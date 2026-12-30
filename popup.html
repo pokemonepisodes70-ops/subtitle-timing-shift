@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Subtitle Timing Shift</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="card">
+      <header class="header">
+        <span class="title">Subtitle Timing Shift</span>
+        <span id="offsetDisplay" class="badge">0.00 s</span>
+      </header>
+
+      <div class="autosync-row">
+        <button id="autoSyncBtn" class="autosync" disabled>Auto-Sync</button>
+        <select id="rangeSelect" title="Search range">
+          <option value="15">&plusmn;15 s</option>
+          <option value="30" selected>&plusmn;30 s</option>
+          <option value="60">&plusmn;60 s</option>
+        </select>
+      </div>
+
+      <p id="autoSyncStatus" class="autosync-status hidden"></p>
+      <button id="applySuggestionBtn" class="suggestion hidden"></button>
+
+      <div class="controls">
+        <button data-delta="-1000" title="Shift 1 second earlier">-1s</button>
+        <button data-delta="-200" title="Shift 200 ms earlier">-0.2s</button>
+        <button id="resetBtn" class="reset" title="Reset timing to 0">Reset</button>
+        <button data-delta="200" title="Shift 200 ms later">+0.2s</button>
+        <button data-delta="1000" title="Shift 1 second later">+1s</button>
+      </div>
+
+      <p class="hint">
+        Positive = subtitles later &bull; Negative = earlier
+      </p>
+
+      <section id="statusBox" class="status">
+        Checking active tab...
+      </section>
+
+      <section class="shortcuts">
+        <div><kbd>Alt+Shift+S</kbd> <span>Auto-Sync</span></div>
+        <div><kbd>\</kbd> <span>Reset to 0</span></div>
+        <div><kbd>[</kbd> / <kbd>]</kbd> <span>&plusmn;0.2 s</span></div>
+        <div><kbd>Shift</kbd> + <kbd>[</kbd>/<kbd>]</kbd> <span>&plusmn;1.0 s</span></div>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
