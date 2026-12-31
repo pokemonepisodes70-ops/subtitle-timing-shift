@@ -219,6 +219,29 @@ button.reset {
   accent-color: #38bdf8;
 }
 
+.pos-row {
+  display: grid;
+  grid-template-columns: auto 1fr 30px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.pos-row input[type='range'] {
+  width: 100%;
+  margin: 0;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.pos-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: #94a3b8;
+  text-align: right;
+}
+
 .shortcuts {
   display: grid;
   grid-template-columns: 1fr 1fr;

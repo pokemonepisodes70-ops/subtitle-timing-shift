@@ -35,6 +35,7 @@
   let selectedTrackKey = null;
   let manualTrackSelected = false;
   let hideSiteCaptions = true;
+  let customBottomPct = null; // null = auto (clamped 9-14%, default 12%)
 
   const savedStyles = new WeakMap(); // Element -> { opacity, opacityP, visibility, visibilityP }
   const hiddenElements = new Set(); // Elements currently hidden by us
@@ -540,10 +541,11 @@
     const fontSizeRatio = Math.max(0.036, Math.min(0.085, rawRatio));
 
     const rawBottomRatio = (vRect.bottom - r.bottom) / vRect.height;
+    // Ignore hover-controls lift (e.g., 24%); keep natural resting subtitle zone (9%–14%).
     const bottomRatio =
-      isTight && Number.isFinite(rawBottomRatio) && rawBottomRatio >= 0.06 && rawBottomRatio <= 0.32
+      isTight && Number.isFinite(rawBottomRatio) && rawBottomRatio >= 0.09 && rawBottomRatio <= 0.14
         ? rawBottomRatio
-        : null;
+        : 0.12;
 
     capturedStyle = {
       fontFamily: cs.fontFamily || '',
@@ -597,10 +599,9 @@
 
       if (s) {
         const fontSize = Math.max(18, Math.min(68, Math.round(r.height * s.fontSizeRatio)));
-        const bottomPad =
-          s.bottomRatio !== null
-            ? Math.max(24, Math.round(r.height * s.bottomRatio))
-            : Math.max(32, Math.round(r.height * 0.105));
+        const bottomRatio =
+          customBottomPct !== null ? customBottomPct / 100 : s.bottomRatio;
+        const bottomPad = Math.max(20, Math.round(r.height * bottomRatio));
         el.style.fontFamily = s.fontFamily;
         el.style.fontSize = `${fontSize}px`;
         el.style.fontWeight = s.fontWeight;
@@ -620,7 +621,8 @@
         el.style.top = `${Math.round(r.bottom - bottomPad)}px`;
       } else {
         const fontSize = Math.max(16, Math.min(44, Math.round(r.height * 0.045)));
-        const bottomPad = Math.max(24, Math.round(r.height * 0.105));
+        const bottomRatio = customBottomPct !== null ? customBottomPct / 100 : 0.12;
+        const bottomPad = Math.max(20, Math.round(r.height * bottomRatio));
         el.style.fontFamily =
           'system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif';
         el.style.fontSize = `${fontSize}px`;
@@ -1198,6 +1200,12 @@
       capturedCueCount: capTrack ? capTrack.cues.length : 0,
       capturedFormat: capTrack ? capTrack.format : null,
       hideSiteCaptions,
+      bottomPct:
+        customBottomPct !== null
+          ? customBottomPct
+          : capturedStyle
+            ? Math.round(capturedStyle.bottomRatio * 100)
+            : 12,
       offsetMs,
       isTopFrame: window === window.top,
     };
@@ -1323,6 +1331,13 @@
       if (!hideSiteCaptions) {
         restoreAllHiddenElements();
       } else {
+        updateCapturedOverlayAndHiding();
+      }
+      sendStatus(msg.requestId, getStats());
+    } else if (msg.type === 'SUBSYNC_SET_BOTTOM_PCT') {
+      const val = Number(msg.bottomPct);
+      if (Number.isFinite(val)) {
+        customBottomPct = Math.max(4, Math.min(35, val));
         updateCapturedOverlayAndHiding();
       }
       sendStatus(msg.requestId, getStats());

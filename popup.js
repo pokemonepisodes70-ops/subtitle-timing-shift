@@ -10,6 +10,8 @@
   const capturedControls = document.getElementById('capturedControls');
   const trackSelect = document.getElementById('trackSelect');
   const hideSiteToggle = document.getElementById('hideSiteToggle');
+  const posSlider = document.getElementById('posSlider');
+  const posVal = document.getElementById('posVal');
   const resetBtn = document.getElementById('resetBtn');
   const deltaButtons = Array.from(document.querySelectorAll('button[data-delta]'));
 
@@ -133,6 +135,11 @@
     if (hasCapturedCues) {
       capturedControls.classList.remove('hidden');
       hideSiteToggle.checked = capturedReport.hideSiteCaptions !== false;
+      const pct = Math.round(
+        typeof capturedReport.bottomPct === 'number' ? capturedReport.bottomPct : 12
+      );
+      posSlider.value = String(pct);
+      posVal.textContent = `${pct}%`;
       const tracks = capturedReport.capturedTracks || [];
       trackSelect.innerHTML = '';
       if (tracks.length > 1) {
@@ -279,6 +286,12 @@
 
   hideSiteToggle.addEventListener('change', () => {
     broadcast('SUBSYNC_SET_HIDE_SITE', { hide: hideSiteToggle.checked });
+  });
+
+  posSlider.addEventListener('input', () => {
+    const pct = Number(posSlider.value) || 12;
+    posVal.textContent = `${pct}%`;
+    broadcast('SUBSYNC_SET_BOTTOM_PCT', { bottomPct: pct });
   });
 
   deltaButtons.forEach((btn) => {
