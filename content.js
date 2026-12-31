@@ -36,6 +36,7 @@
   let manualTrackSelected = false;
   let hideSiteCaptions = true;
   let customBottomPct = null; // null = auto (clamped 9-14%, default 12%)
+  let lastPageUrl = location.href;
 
   const savedStyles = new WeakMap(); // Element -> { opacity, opacityP, visibility, visibilityP }
   const hiddenElements = new Set(); // Elements currently hidden by us
@@ -536,9 +537,9 @@
       bg !== 'transparent' &&
       !/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)/i.test(bg);
 
-    // Guard against unscaled / inherited tiny default font-size (e.g., 16px on 1080p).
+    // Guard against unscaled tiny defaults (e.g., 16px on 1080p) and oversized zoom.
     const rawRatio = visualFs / vRect.height;
-    const fontSizeRatio = Math.max(0.036, Math.min(0.085, rawRatio));
+    const fontSizeRatio = Math.max(0.034, Math.min(0.050, rawRatio));
 
     const rawBottomRatio = (vRect.bottom - r.bottom) / vRect.height;
     // Ignore hover-controls lift (e.g., 24%); keep natural resting subtitle zone (9%–14%).
@@ -596,9 +597,14 @@
 
       const r = video.getBoundingClientRect();
       const s = capturedStyle;
+      const lineCount = text.split('\n').length;
+      const multiLineScale = lineCount >= 4 ? 0.82 : lineCount === 3 ? 0.90 : 1;
 
       if (s) {
-        const fontSize = Math.max(18, Math.min(68, Math.round(r.height * s.fontSizeRatio)));
+        const fontSize = Math.max(
+          16,
+          Math.min(54, Math.round(r.height * s.fontSizeRatio * multiLineScale))
+        );
         const bottomRatio =
           customBottomPct !== null ? customBottomPct / 100 : s.bottomRatio;
         const bottomPad = Math.max(20, Math.round(r.height * bottomRatio));
@@ -642,10 +648,13 @@
         el.style.top = `${Math.round(r.bottom - bottomPad)}px`;
       }
 
-      const maxW = Math.max(240, Math.round(r.width * 0.88));
+      const maxW = Math.max(280, Math.round(r.width * 0.88));
       el.style.left = `${Math.round(r.left + r.width / 2)}px`;
       el.style.transform = 'translate(-50%, -100%)';
+      // width: max-content prevents position:fixed left:50% from shrinking box to 50% width.
+      el.style.width = 'max-content';
       el.style.maxWidth = `${maxW}px`;
+      el.style.textWrap = 'balance';
       if (el.textContent !== text) {
         el.textContent = text;
       }
@@ -677,7 +686,45 @@
     }
   }
 
+  function reflowCueBlock(block) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length <= 1) return lines.join('');
+    // Preserve deliberate speaker/lyric line breaks.
+    const out = [lines[0]];
+    for (let i = 1; i < lines.length; i++) {
+      if (/^[-–—♪♫]/.test(lines[i])) {
+        out.push(lines[i]);
+      } else {
+        out[out.length - 1] += ` ${lines[i]}`;
+      }
+    }
+    return out.join('\n');
+  }
+
+  function resetForSpaNavigation() {
+    removeOverlay();
+    restoreAllHiddenElements();
+    verifiedCaptionEls.clear();
+    capturedTracks.clear();
+    selectedTrackKey = null;
+    manualTrackSelected = false;
+    capturedStyle = null;
+    offsetMs = 0;
+    ensureOverlayLoop();
+    ensureResyncLoop();
+  }
+
+  function checkSpaNavigation() {
+    if (location.href !== lastPageUrl) {
+      lastPageUrl = location.href;
+      resetForSpaNavigation();
+      return true;
+    }
+    return false;
+  }
+
   function updateCapturedOverlayAndHiding() {
+    if (checkSpaNavigation()) return;
     const videos = getAllVideos();
     const native = countNativeStats(videos);
     const useCaptured = native.activeTracks === 0 && native.totalCues === 0 && capturedTracks.size > 0;
@@ -724,7 +771,10 @@
       seenNorms.add(norm);
       uniqueTexts.push(txt);
     }
-    const shiftedText = uniqueTexts.join('\n').trim();
+    const totalRawLines = uniqueTexts.reduce((sum, txt) => sum + txt.split('\n').length, 0);
+    const displayBlocks =
+      totalRawLines >= 3 ? uniqueTexts.map(reflowCueBlock) : uniqueTexts;
+    const shiftedText = displayBlocks.join('\n').trim();
     renderOverlay(video, shiftedText);
 
     // 2. Hide the site's original unshifted duplicate subtitle DOM element(s).
@@ -820,12 +870,16 @@
 
   function handleInterceptedSubtitles(data) {
     if (!data || !globalThis.SubSyncParser) return;
+    checkSpaNavigation();
     const parsed = globalThis.SubSyncParser.parseSubtitles(data.text, data.contentType || '');
     if (!parsed || parsed.cues.length === 0) return;
 
     const key = globalThis.SubSyncParser.normalizeTrackKey(data.url);
     let tr = capturedTracks.get(key);
-    if (!tr) {
+    const isFullFile = parsed.cues.length >= 25;
+    if (!tr || isFullFile) {
+      // Replace track cleanly when a full subtitle file arrives on the same key
+      // so two different-timing versions never mix together.
       tr = {
         key,
         label: globalThis.SubSyncParser.guessTrackLabel(data.url, capturedTracks.size),
@@ -1027,6 +1081,7 @@
   }
 
   function pickPrimaryVideoAndTimeline() {
+    checkSpaNavigation();
     const videos = getAllVideos();
     let bestVideo = null;
     let bestCues = [];
@@ -1176,6 +1231,7 @@
   }
 
   function getStats() {
+    checkSpaNavigation();
     const videos = getAllVideos();
     const native = countNativeStats(videos);
     const useCaptured =

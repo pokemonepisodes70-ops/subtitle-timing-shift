@@ -267,10 +267,12 @@
     if (url.startsWith('blob:')) return url;
     try {
       const u = new URL(url, 'http://localhost');
-      // Collapse HLS/DASH chunked VTT segment filenames so segments merge into one track.
+      // Only collapse explicit HLS/DASH chunked segment names (seg_001.vtt, chunk-12.vtt,
+      // or zero-padded /0001.vtt) so distinct numeric subtitle IDs (12345.srt vs 67890.srt)
+      // never get merged together.
       const cleanPath = u.pathname
-        .replace(/([/_-])(?:seg|segment|chunk|part)?\d{2,6}(\.(?:vtt|srt))$/i, '$1*$2')
-        .replace(/\/\d+(\.(?:vtt|srt))$/i, '/*$1');
+        .replace(/([/_-])(?:seg|segment|chunk|part)[_-]?\d{1,6}(\.(?:vtt|srt))$/i, '$1*$2')
+        .replace(/\/0\d{2,5}(\.(?:vtt|srt))$/i, '/*$1');
       return `${u.origin}${cleanPath}`;
     } catch (_) {
       return url.split('?')[0];
