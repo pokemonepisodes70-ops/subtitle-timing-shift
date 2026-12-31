@@ -8,24 +8,51 @@
   const NORMAL_STEP_MS = 200;
   const COARSE_STEP_MS = 1000;
   const TOAST_ID = '__sts_toast__';
+  const OVERLAY_ID = '__sts_overlay__';
   const RESYNC_INTERVAL_MS = 600;
   const TICK_INTERVAL_MS = 100;
+  const OVERLAY_INTERVAL_MS = 50;
   const CAPTION_KINDS = new Set(['', 'subtitles', 'captions']);
+  const INTERACTIVE_SEL = 'button, input, select, textarea, video, audio, svg, a, iframe';
 
   let offsetMs = 0;
   let toastTimer = null;
   let resyncTimer = null;
   let tickTimer = null;
   let tickSessionId = null;
+  let overlayTimer = null;
+  let domObserver = null;
+  let mutatingSelf = false;
+  let trackMatchTick = 0;
   let lastExportedCueCount = 0;
+
   const originalCues = new WeakMap(); // TextTrackCue -> { start, end }
   const boundTracks = new WeakSet();
   const boundVideos = new WeakSet();
+
+  // Captured custom JS player tracks: key -> { key, label, format, cues, cueKeys, domHits, updatedAt }
+  const capturedTracks = new Map();
+  let selectedTrackKey = null;
+  let manualTrackSelected = false;
+  let hideSiteCaptions = true;
+
+  const savedStyles = new WeakMap(); // Element -> { opacity, opacityP, visibility, visibilityP }
+  const hiddenElements = new Set(); // Elements currently hidden by us
+  const verifiedCaptionEls = new Set(); // Confirmed caption containers
+  let capturedStyle = null; // Cloned visual style from site's own caption element
 
   function formatOffset(ms) {
     const sign = ms > 0 ? '+' : '';
     if (ms === 0) return '0.00 s';
     return `${sign}${(ms / 1000).toFixed(2)} s`;
+  }
+
+  function normalizeText(str) {
+    if (!str) return '';
+    return String(str)
+      .toLowerCase()
+      .replace(/[^a-z0-9\u00c0-\uffff]+/g, ' ')
+      .trim();
   }
 
   function isTypingTarget(target) {
@@ -67,6 +94,19 @@
     return originalCues.get(cue);
   }
 
+  function isPureNonSpeechText(raw) {
+    if (typeof raw !== 'string' || !raw) return false;
+    const stripped = raw
+      .replace(/<[^>]*>/g, '')
+      .replace(/\{[^}]*\}/g, '')
+      .trim();
+    if (!stripped) return true;
+    if (/^[♪♫\s]+$/.test(stripped)) return true;
+    if (/^[♪♫][\s\S]*[♪♫]$/.test(stripped)) return true;
+    if (/^(\[[^\]]*\]|\([^)]*\)|[♪♫\-–—\s])+$/.test(stripped)) return true;
+    return false;
+  }
+
   function shiftCueSafely(cue, newStart, newEnd) {
     const start = Math.max(0, newStart);
     const end = Math.max(0, newEnd);
@@ -80,7 +120,6 @@
     }
 
     try {
-      // Update in safe order so startTime never temporarily exceeds endTime.
       if (start >= cue.endTime) {
         cue.endTime = clampedEnd;
         cue.startTime = start;
@@ -102,7 +141,6 @@
 
     if (offsetMs === 0 && !forceZeroPass) return cueList.length;
 
-    // Snapshot first: mutating cue.startTime re-sorts TextTrackCueList live.
     const cues = Array.from(cueList);
     const shiftSec = offsetMs / 1000;
 
@@ -154,6 +192,646 @@
     });
   }
 
+  function countNativeStats(videos) {
+    let captionTracks = 0;
+    let activeTracks = 0;
+    let totalCues = 0;
+
+    for (let i = 0; i < videos.length; i++) {
+      const tracks = videos[i].textTracks;
+      if (!tracks) continue;
+      for (let j = 0; j < tracks.length; j++) {
+        const track = tracks[j];
+        if (!isCaptionTrack(track)) continue;
+        captionTracks++;
+        if (track.mode !== 'disabled') {
+          activeTracks++;
+          if (track.cues) totalCues += track.cues.length;
+        }
+      }
+    }
+
+    return { captionTracks, activeTracks, totalCues };
+  }
+
+  function getSelectedCapturedTrack() {
+    if (selectedTrackKey && capturedTracks.has(selectedTrackKey)) {
+      return capturedTracks.get(selectedTrackKey);
+    }
+    let best = null;
+    for (const tr of capturedTracks.values()) {
+      if (
+        !best ||
+        tr.domHits > best.domHits ||
+        (tr.domHits === best.domHits && tr.cues.length > best.cues.length)
+      ) {
+        best = tr;
+      }
+    }
+    if (best) selectedTrackKey = best.key;
+    return best;
+  }
+
+  function pickPrimaryVideo() {
+    const videos = getAllVideos();
+    if (videos.length === 0) return null;
+    let best = videos[0];
+    let bestArea = 0;
+    for (let i = 0; i < videos.length; i++) {
+      const v = videos[i];
+      const r = v.getBoundingClientRect();
+      const area = r.width * r.height;
+      const isPlaying = !v.paused && !v.ended;
+      const bestPlaying = !best.paused && !best.ended;
+      if ((isPlaying && !bestPlaying && area > 20000) || (isPlaying === bestPlaying && area > bestArea)) {
+        best = v;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
+  function getActiveCuesForTrack(track, tSec, padSec = 0) {
+    if (!track || !track.cues.length) return [];
+    const out = [];
+    const cues = track.cues;
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (c.start - padSec <= tSec && tSec <= c.end + padSec) {
+        out.push(c);
+      } else if (c.start - padSec > tSec) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  function hideElement(el) {
+    if (!el || hiddenElements.has(el)) return;
+    mutatingSelf = true;
+    try {
+      savedStyles.set(el, {
+        opacity: el.style.getPropertyValue('opacity'),
+        opacityP: el.style.getPropertyPriority('opacity'),
+        visibility: el.style.getPropertyValue('visibility'),
+        visibilityP: el.style.getPropertyPriority('visibility'),
+      });
+      el.style.setProperty('opacity', '0', 'important');
+      el.style.setProperty('visibility', 'hidden', 'important');
+      hiddenElements.add(el);
+    } finally {
+      mutatingSelf = false;
+    }
+  }
+
+  function restoreElement(el) {
+    if (!el || !hiddenElements.has(el)) return;
+    mutatingSelf = true;
+    try {
+      const prev = savedStyles.get(el);
+      if (prev && prev.opacity) {
+        el.style.setProperty('opacity', prev.opacity, prev.opacityP || '');
+      } else {
+        el.style.removeProperty('opacity');
+      }
+      if (prev && prev.visibility) {
+        el.style.setProperty('visibility', prev.visibility, prev.visibilityP || '');
+      } else {
+        el.style.removeProperty('visibility');
+      }
+      hiddenElements.delete(el);
+    } finally {
+      mutatingSelf = false;
+    }
+  }
+
+  function restoreAllHiddenElements() {
+    if (hiddenElements.size === 0) return;
+    mutatingSelf = true;
+    try {
+      for (const el of hiddenElements) {
+        const prev = savedStyles.get(el);
+        if (prev && prev.opacity) {
+          el.style.setProperty('opacity', prev.opacity, prev.opacityP || '');
+        } else {
+          el.style.removeProperty('opacity');
+        }
+        if (prev && prev.visibility) {
+          el.style.setProperty('visibility', prev.visibility, prev.visibilityP || '');
+        } else {
+          el.style.removeProperty('visibility');
+        }
+      }
+      hiddenElements.clear();
+    } finally {
+      mutatingSelf = false;
+    }
+  }
+
+  function rectsOverlap(a, b) {
+    return a.width > 0 && a.height > 0 && a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+  }
+
+  function hasOnlyCaptionLikeClass(el) {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const testId = el.getAttribute ? el.getAttribute('data-testid') || '' : '';
+    const role = el.getAttribute ? el.getAttribute('role') || '' : '';
+    return /subtitle|caption|cue|vtt|srt|sub-?text|sub-?overlay|cc-?text/i.test(
+      `${cls} ${testId} ${role}`
+    );
+  }
+
+  function findMatchingSiteCaptionElements(video, cueNorms) {
+    if (!video || cueNorms.length === 0) return [];
+    const vRect = video.getBoundingClientRect();
+    if (vRect.width < 100 || vRect.height < 60) return [];
+
+    // Scan the full fullscreen container or document body so sibling overlay divs
+    // outside the video's immediate 100%x100% wrapper are never missed.
+    const scope =
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      document.body ||
+      document.documentElement;
+    if (!scope) return [];
+
+    const cueCompacts = cueNorms.map((cn) => cn.replace(/\s+/g, ''));
+    const candidates = [];
+
+    function scan(root) {
+      if (!root || !root.querySelectorAll) return;
+      const els = root.querySelectorAll('*');
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        if (el.shadowRoot) scan(el.shadowRoot);
+        if (el.id === OVERLAY_ID || el.id === TOAST_ID) continue;
+        if (el.closest && (el.closest(`#${OVERLAY_ID}`) || el.closest(`#${TOAST_ID}`))) continue;
+
+        const tag = el.tagName;
+        if (
+          tag === 'HTML' ||
+          tag === 'BODY' ||
+          tag === 'VIDEO' ||
+          tag === 'AUDIO' ||
+          tag === 'SCRIPT' ||
+          tag === 'STYLE' ||
+          tag === 'SVG' ||
+          tag === 'PATH' ||
+          tag === 'BUTTON' ||
+          tag === 'INPUT' ||
+          tag === 'SELECT' ||
+          tag === 'A'
+        ) {
+          continue;
+        }
+        if (el.querySelector && el.querySelector(INTERACTIVE_SEL)) continue;
+
+        const text = el.textContent;
+        if (!text || text.length > 420) continue;
+        const norm = normalizeText(text);
+        if (norm.length < 2) continue;
+
+        let matched = false;
+        const normCompact = norm.replace(/\s+/g, '');
+        for (let k = 0; k < cueNorms.length; k++) {
+          const cn = cueNorms[k];
+          if (!cn) continue;
+          const cnCompact = cueCompacts[k];
+          if (norm === cn || (normCompact.length >= 2 && normCompact === cnCompact)) {
+            matched = true;
+            break;
+          }
+          if (norm.length >= 4 && cn.includes(norm)) {
+            matched = true;
+            break;
+          }
+          if (normCompact.length >= 4 && cnCompact.includes(normCompact)) {
+            matched = true;
+            break;
+          }
+          if (cn.length >= 5 && norm.includes(cn) && norm.length <= cn.length * 1.45 + 16) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
+
+        const r = el.getBoundingClientRect();
+        // Allow full-height inset-0 subtitle wrappers too (already safe via INTERACTIVE_SEL
+        // + strict cue-text match above).
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.height > vRect.height * 1.2 || !rectsOverlap(r, vRect)) continue;
+        candidates.push(el);
+      }
+    }
+
+    scan(scope);
+    return candidates;
+  }
+
+  function getToastHost() {
+    return (
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      document.documentElement
+    );
+  }
+
+  function removeOverlay() {
+    const el = document.getElementById(OVERLAY_ID);
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+
+  function captureStyleFromElements(video, matchedEls) {
+    if (capturedStyle || !video || !matchedEls || matchedEls.length === 0) return;
+    const vRect = video.getBoundingClientRect();
+    if (vRect.width < 100 || vRect.height < 60) return;
+
+    // Pick the deepest / tightest visible text element (most accurate font & box style).
+    let best = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < matchedEls.length; i++) {
+      const el = matchedEls[i];
+      if (!el.isConnected || hiddenElements.has(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const cs = window.getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) {
+        continue;
+      }
+      const fs = parseFloat(cs.fontSize);
+      if (!Number.isFinite(fs) || fs < 12 || fs > 96) continue;
+      const area = r.width * r.height;
+      // Prefer inner elements with smaller area so we match the actual cue text span/p.
+      if (area < bestScore) {
+        bestScore = area;
+        best = { el, r, cs, fs };
+      }
+    }
+    if (!best) return;
+
+    const { r, cs, fs } = best;
+    const isTight = r.height <= vRect.height * 0.42;
+    const bg = cs.backgroundColor || '';
+    const hasBg =
+      isTight &&
+      bg &&
+      bg !== 'transparent' &&
+      !/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)/i.test(bg);
+
+    let lineHeight = cs.lineHeight;
+    if (lineHeight && lineHeight.endsWith('px')) {
+      const lhPx = parseFloat(lineHeight);
+      if (Number.isFinite(lhPx) && lhPx > 0) {
+        lineHeight = String(+(lhPx / fs).toFixed(3));
+      }
+    }
+
+    const rawBottomRatio = (vRect.bottom - r.bottom) / vRect.height;
+    const bottomRatio =
+      isTight && Number.isFinite(rawBottomRatio) && rawBottomRatio >= 0.01 && rawBottomRatio <= 0.35
+        ? rawBottomRatio
+        : null;
+
+    capturedStyle = {
+      fontFamily: cs.fontFamily || '',
+      fontSizeRatio: fs / vRect.height,
+      fontWeight: cs.fontWeight || '600',
+      fontStyle: cs.fontStyle || 'normal',
+      lineHeight: lineHeight || '1.28',
+      letterSpacing: cs.letterSpacing || 'normal',
+      color: cs.color || '#ffffff',
+      textShadow: cs.textShadow || '',
+      webkitTextStroke: cs.webkitTextStroke || '',
+      webkitTextStrokeWidth: cs.webkitTextStrokeWidth || '',
+      webkitTextStrokeColor: cs.webkitTextStrokeColor || '',
+      textAlign: cs.textAlign === 'left' || cs.textAlign === 'right' ? cs.textAlign : 'center',
+      textTransform: cs.textTransform || 'none',
+      backgroundColor: hasBg ? bg : 'transparent',
+      padding: hasBg ? cs.padding : '2px 10px',
+      borderRadius: hasBg ? cs.borderRadius : '0px',
+      bottomRatio,
+    };
+  }
+
+  function renderOverlay(video, text) {
+    mutatingSelf = true;
+    try {
+      if (!video || !text) {
+        removeOverlay();
+        return;
+      }
+      const host = getToastHost();
+      if (!host) return;
+
+      let el = document.getElementById(OVERLAY_ID);
+      if (!el) {
+        el = document.createElement('div');
+        el.id = OVERLAY_ID;
+        Object.assign(el.style, {
+          position: 'fixed',
+          zIndex: '2147483645',
+          pointerEvents: 'none',
+          whiteSpace: 'pre-wrap',
+          boxSizing: 'border-box',
+        });
+      }
+      if (el.parentNode !== host) {
+        host.appendChild(el);
+      }
+
+      const r = video.getBoundingClientRect();
+      const s = capturedStyle;
+
+      if (s) {
+        const fontSize = Math.max(13, Math.min(64, Math.round(r.height * s.fontSizeRatio)));
+        const bottomPad =
+          s.bottomRatio !== null
+            ? Math.max(10, Math.round(r.height * s.bottomRatio))
+            : Math.max(24, Math.round(r.height * 0.105));
+        el.style.fontFamily = s.fontFamily;
+        el.style.fontSize = `${fontSize}px`;
+        el.style.fontWeight = s.fontWeight;
+        el.style.fontStyle = s.fontStyle;
+        el.style.lineHeight = s.lineHeight;
+        el.style.letterSpacing = s.letterSpacing;
+        el.style.color = s.color;
+        el.style.textShadow = s.textShadow;
+        el.style.webkitTextStroke = s.webkitTextStroke;
+        el.style.webkitTextStrokeWidth = s.webkitTextStrokeWidth;
+        el.style.webkitTextStrokeColor = s.webkitTextStrokeColor;
+        el.style.textAlign = s.textAlign;
+        el.style.textTransform = s.textTransform;
+        el.style.backgroundColor = s.backgroundColor;
+        el.style.padding = s.padding;
+        el.style.borderRadius = s.borderRadius;
+        el.style.top = `${Math.round(r.bottom - bottomPad)}px`;
+      } else {
+        const fontSize = Math.max(16, Math.min(44, Math.round(r.height * 0.045)));
+        const bottomPad = Math.max(24, Math.round(r.height * 0.105));
+        el.style.fontFamily =
+          'system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif';
+        el.style.fontSize = `${fontSize}px`;
+        el.style.fontWeight = '600';
+        el.style.fontStyle = 'normal';
+        el.style.lineHeight = '1.28';
+        el.style.letterSpacing = 'normal';
+        el.style.color = '#ffffff';
+        el.style.textShadow =
+          '0 0 4px rgba(0,0,0,0.95), 0 2px 6px rgba(0,0,0,0.95), 1px 1px 2px rgba(0,0,0,0.95), -1px -1px 2px rgba(0,0,0,0.95)';
+        el.style.webkitTextStroke = '';
+        el.style.textAlign = 'center';
+        el.style.textTransform = 'none';
+        el.style.backgroundColor = 'transparent';
+        el.style.padding = '2px 10px';
+        el.style.borderRadius = '0px';
+        el.style.top = `${Math.round(r.bottom - bottomPad)}px`;
+      }
+
+      const maxW = Math.max(240, Math.round(r.width * 0.88));
+      el.style.left = `${Math.round(r.left + r.width / 2)}px`;
+      el.style.transform = 'translate(-50%, -100%)';
+      el.style.maxWidth = `${maxW}px`;
+      if (el.textContent !== text) {
+        el.textContent = text;
+      }
+    } finally {
+      mutatingSelf = false;
+    }
+  }
+
+  function autoDetectActiveCapturedTrack(video) {
+    if (!video || capturedTracks.size === 0) return;
+    const t = video.currentTime || 0;
+    for (const tr of capturedTracks.values()) {
+      const cues = getActiveCuesForTrack(tr, t, 0.25);
+      if (cues.length === 0) continue;
+      const norms = cues.map((c) => normalizeText(c.text)).filter((s) => s.length >= 4);
+      if (norms.length === 0) continue;
+      const matches = findMatchingSiteCaptionElements(video, norms);
+      if (matches.length > 0) {
+        if (!capturedStyle) {
+          captureStyleFromElements(video, matches);
+        }
+        if (capturedTracks.size > 1 && !manualTrackSelected) {
+          tr.domHits += 1;
+          if (!selectedTrackKey || tr.domHits >= (capturedTracks.get(selectedTrackKey)?.domHits || 0)) {
+            selectedTrackKey = tr.key;
+          }
+        }
+      }
+    }
+  }
+
+  function updateCapturedOverlayAndHiding() {
+    const videos = getAllVideos();
+    const native = countNativeStats(videos);
+    const useCaptured = native.activeTracks === 0 && native.totalCues === 0 && capturedTracks.size > 0;
+
+    if (!useCaptured || offsetMs === 0) {
+      removeOverlay();
+      restoreAllHiddenElements();
+      // Still passively identify which captured track matches the player's DOM.
+      if (useCaptured && trackMatchTick++ % 10 === 0) {
+        autoDetectActiveCapturedTrack(pickPrimaryVideo());
+      }
+      return;
+    }
+
+    const video = pickPrimaryVideo();
+    if (!video) {
+      removeOverlay();
+      restoreAllHiddenElements();
+      return;
+    }
+
+    if (trackMatchTick++ % 12 === 0) {
+      autoDetectActiveCapturedTrack(video);
+    }
+
+    const track = getSelectedCapturedTrack();
+    if (!track) {
+      removeOverlay();
+      restoreAllHiddenElements();
+      return;
+    }
+
+    const t = video.currentTime || 0;
+    const shiftSec = offsetMs / 1000;
+
+    // 1. Render shifted subtitle text from the site's own captured cues (deduped).
+    const shiftedCues = getActiveCuesForTrack(track, t - shiftSec, 0);
+    const uniqueTexts = [];
+    const seenNorms = new Set();
+    for (let i = 0; i < shiftedCues.length; i++) {
+      const txt = dedupeRepeatedCueBlock(shiftedCues[i].text);
+      const norm = normalizeText(txt);
+      if (!norm || seenNorms.has(norm)) continue;
+      seenNorms.add(norm);
+      uniqueTexts.push(txt);
+    }
+    const shiftedText = uniqueTexts.join('\n').trim();
+    renderOverlay(video, shiftedText);
+
+    // 2. Hide the site's original unshifted duplicate subtitle DOM element(s).
+    if (!hideSiteCaptions) {
+      restoreAllHiddenElements();
+      return;
+    }
+
+    // Also keep previously verified caption containers hidden if still safe.
+    for (const el of Array.from(verifiedCaptionEls)) {
+      if (
+        !el.isConnected ||
+        (el.querySelector && el.querySelector(INTERACTIVE_SEL)) ||
+        (el.textContent && el.textContent.length > 420)
+      ) {
+        restoreElement(el);
+        verifiedCaptionEls.delete(el);
+        continue;
+      }
+      hideElement(el);
+    }
+
+    const origCues = getActiveCuesForTrack(track, t, 0.7);
+    const origNorms = origCues.map((c) => normalizeText(c.text)).filter((s) => s.length >= 2);
+    if (origNorms.length > 0) {
+      const matchedEls = findMatchingSiteCaptionElements(video, origNorms);
+      // Capture visual styling BEFORE hiding the site's element.
+      if (!capturedStyle && matchedEls.length > 0) {
+        captureStyleFromElements(video, matchedEls);
+      }
+      for (let i = 0; i < matchedEls.length; i++) {
+        const el = matchedEls[i];
+        verifiedCaptionEls.add(el);
+        hideElement(el);
+        // If parent looks strictly like a caption container, keep it hidden across cue swaps.
+        const parent = el.parentElement;
+        if (
+          parent &&
+          parent !== document.body &&
+          parent !== document.documentElement &&
+          (!parent.querySelector || !parent.querySelector(INTERACTIVE_SEL)) &&
+          hasOnlyCaptionLikeClass(parent)
+        ) {
+          verifiedCaptionEls.add(parent);
+          hideElement(parent);
+        }
+      }
+    }
+  }
+
+  function ensureDomObserver() {
+    const needsObserver = capturedTracks.size > 0 && hideSiteCaptions && offsetMs !== 0;
+    if (needsObserver && !domObserver && typeof MutationObserver === 'function') {
+      domObserver = new MutationObserver(() => {
+        if (mutatingSelf || offsetMs === 0 || !hideSiteCaptions) return;
+        updateCapturedOverlayAndHiding();
+      });
+      domObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    } else if (!needsObserver && domObserver) {
+      domObserver.disconnect();
+      domObserver = null;
+    }
+  }
+
+  function ensureOverlayLoop() {
+    ensureDomObserver();
+    const needsLoop = capturedTracks.size > 0;
+    if (needsLoop && overlayTimer === null) {
+      overlayTimer = setInterval(updateCapturedOverlayAndHiding, OVERLAY_INTERVAL_MS);
+    } else if (!needsLoop && overlayTimer !== null) {
+      clearInterval(overlayTimer);
+      overlayTimer = null;
+    }
+  }
+
+  function dedupeRepeatedCueBlock(text) {
+    if (!text) return '';
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length >= 2 && lines.length % 2 === 0) {
+      const half = lines.length / 2;
+      const firstHalf = normalizeText(lines.slice(0, half).join(' '));
+      const secondHalf = normalizeText(lines.slice(half).join(' '));
+      if (firstHalf && firstHalf === secondHalf) {
+        return lines.slice(0, half).join('\n');
+      }
+    }
+    return text;
+  }
+
+  function handleInterceptedSubtitles(data) {
+    if (!data || !globalThis.SubSyncParser) return;
+    const parsed = globalThis.SubSyncParser.parseSubtitles(data.text, data.contentType || '');
+    if (!parsed || parsed.cues.length === 0) return;
+
+    const key = globalThis.SubSyncParser.normalizeTrackKey(data.url);
+    let tr = capturedTracks.get(key);
+    if (!tr) {
+      tr = {
+        key,
+        label: globalThis.SubSyncParser.guessTrackLabel(data.url, capturedTracks.size),
+        format: parsed.format || 'sub',
+        cues: [],
+        cueKeys: new Set(),
+        domHits: 0,
+        updatedAt: Date.now(),
+      };
+      capturedTracks.set(key, tr);
+    }
+
+    let added = 0;
+    for (let i = 0; i < parsed.cues.length; i++) {
+      const rawCue = parsed.cues[i];
+      const text = dedupeRepeatedCueBlock(rawCue.text);
+      const norm = normalizeText(text);
+      if (!norm) continue;
+      const dedupeKey = `${Math.round(rawCue.start * 4)}|${Math.round(rawCue.end * 4)}|${norm}`;
+      if (tr.cueKeys.has(dedupeKey)) continue;
+
+      // Also skip if an identical-text cue overlaps or touches within 0.5 s.
+      let isOverlapDup = false;
+      for (let j = tr.cues.length - 1; j >= 0; j--) {
+        const existing = tr.cues[j];
+        if (existing.end < rawCue.start - 0.5) break;
+        if (existing.start > rawCue.end + 0.5) continue;
+        if (normalizeText(existing.text) === norm) {
+          existing.start = Math.min(existing.start, rawCue.start);
+          existing.end = Math.max(existing.end, rawCue.end);
+          isOverlapDup = true;
+          break;
+        }
+      }
+      if (isOverlapDup) continue;
+
+      tr.cueKeys.add(dedupeKey);
+      tr.cues.push({ start: rawCue.start, end: rawCue.end, text });
+      added++;
+    }
+
+    if (added > 0) {
+      tr.cues.sort((a, b) => a.start - b.start);
+      tr.updatedAt = Date.now();
+    }
+
+    // Auto-select the first substantial track, or a newer track if user hasn't picked one
+    // and current track has zero DOM matches.
+    if (!selectedTrackKey) {
+      selectedTrackKey = key;
+    } else if (!manualTrackSelected && key !== selectedTrackKey) {
+      const cur = capturedTracks.get(selectedTrackKey);
+      if (cur && cur.domHits === 0 && tr.cues.length >= 20 && tr.cues.length > cur.cues.length) {
+        selectedTrackKey = key;
+      }
+    }
+
+    ensureOverlayLoop();
+  }
+
   function applyOffsetToAll(forceZeroPass = false) {
     const videos = getAllVideos();
     let captionTracks = 0;
@@ -179,11 +857,19 @@
       }
     }
 
+    const useCaptured = activeTracks === 0 && totalCues === 0 && capturedTracks.size > 0;
+    const capTrack = useCaptured ? getSelectedCapturedTrack() : null;
+    updateCapturedOverlayAndHiding();
+
     return {
       videos: videos.length,
       captionTracks,
       activeTracks,
       totalCues,
+      sourceMode: useCaptured ? 'captured' : activeTracks > 0 ? 'native' : 'none',
+      capturedTrackCount: capturedTracks.size,
+      capturedCueCount: capTrack ? capTrack.cues.length : 0,
+      capturedFormat: capTrack ? capTrack.format : null,
       offsetMs,
     };
   }
@@ -202,14 +888,6 @@
       clearInterval(resyncTimer);
       resyncTimer = null;
     }
-  }
-
-  function getToastHost() {
-    return (
-      document.fullscreenElement ||
-      document.webkitFullscreenElement ||
-      document.documentElement
-    );
   }
 
   function showToast(text, isWarning = false) {
@@ -264,14 +942,19 @@
     offsetMs = Math.round(newOffsetMs);
     const forceZeroPass = offsetMs === 0 && prev !== 0;
     const stats = applyOffsetToAll(forceZeroPass);
+    ensureOverlayLoop();
     ensureResyncLoop();
 
     if (customToast) {
       showToast(customToast, false);
     } else if (shouldToast && stats.videos > 0) {
-      if (stats.captionTracks === 0) {
+      if (stats.sourceMode === 'captured') {
+        const direction =
+          offsetMs > 0 ? 'later' : offsetMs < 0 ? 'earlier' : 'original';
+        showToast(`Subtitles: ${formatOffset(offsetMs)} (${direction}, overlay)`);
+      } else if (stats.captionTracks === 0) {
         showToast(
-          `Subtitles: ${formatOffset(offsetMs)} (no native tracks here)`,
+          `Subtitles: ${formatOffset(offsetMs)} (no tracks detected — refresh?)`,
           true
         );
       } else if (stats.activeTracks === 0) {
@@ -289,27 +972,13 @@
     return stats;
   }
 
-  function isPureNonSpeechCue(cue) {
-    const raw = typeof cue.text === 'string' ? cue.text : '';
-    if (!raw) return false;
-    const stripped = raw
-      .replace(/<[^>]*>/g, '')
-      .replace(/\{[^}]*\}/g, '')
-      .trim();
-    if (!stripped) return true;
-    // Skip SDH music/sound-effect descriptors like "[music playing]", "(sighs)", "♪ ... ♪".
-    if (/^[♪♫\s]+$/.test(stripped)) return true;
-    if (/^[♪♫][\s\S]*[♪♫]$/.test(stripped)) return true;
-    if (/^(\[[^\]]*\]|\([^)]*\)|[♪♫\-–—\s])+$/.test(stripped)) return true;
-    return false;
-  }
-
   function pickPrimaryVideoAndTimeline() {
     const videos = getAllVideos();
     let bestVideo = null;
     let bestCues = [];
     let totalCaptionTracks = 0;
 
+    // 1. Check native HTML5 textTracks first.
     for (let i = 0; i < videos.length; i++) {
       const video = videos[i];
       const tracks = video.textTracks;
@@ -332,14 +1001,13 @@
           const orig = getOrigTimes(cue);
           if (orig.end > orig.start) {
             allCues.push([orig.start, orig.end]);
-            if (!isPureNonSpeechCue(cue)) {
+            if (!isPureNonSpeechText(cue.text)) {
               speechCues.push([orig.start, orig.end]);
             }
           }
         }
       }
 
-      // Use speech-only cues when plenty exist; otherwise fall back to all cues.
       const videoCues =
         speechCues.length >= Math.max(5, allCues.length * 0.2)
           ? speechCues
@@ -354,6 +1022,31 @@
       ) {
         bestVideo = video;
         bestCues = videoCues;
+      }
+    }
+
+    // 2. Fallback to intercepted custom JS subtitle track.
+    if (bestCues.length === 0 && capturedTracks.size > 0) {
+      const cap = getSelectedCapturedTrack();
+      const video = pickPrimaryVideo();
+      if (cap && cap.cues.length > 0 && video) {
+        const allCues = [];
+        const speechCues = [];
+        for (let i = 0; i < cap.cues.length; i++) {
+          const c = cap.cues[i];
+          if (c.end > c.start) {
+            allCues.push([c.start, c.end]);
+            if (!isPureNonSpeechText(c.text)) {
+              speechCues.push([c.start, c.end]);
+            }
+          }
+        }
+        bestVideo = video;
+        bestCues =
+          speechCues.length >= Math.max(5, allCues.length * 0.2)
+            ? speechCues
+            : allCues;
+        totalCaptionTracks += capturedTracks.size;
       }
     }
 
@@ -391,11 +1084,12 @@
         type: 'SUBSYNC_TICK',
         sessionId,
         currentTime: info.video.currentTime || 0,
-        paused: Boolean(info.video.paused || info.video.ended || info.video.readyState < 2),
+        paused: Boolean(
+          info.video.paused || info.video.ended || info.video.readyState < 2
+        ),
         playbackRate: info.video.playbackRate || 1,
       };
 
-      // Send updated cues if HLS/DASH buffered more subtitle segments.
       if (info.cues.length !== lastExportedCueCount && info.cues.length > 0) {
         lastExportedCueCount = info.cues.length;
         payload.cues = info.cues;
@@ -429,29 +1123,29 @@
 
   function getStats() {
     const videos = getAllVideos();
-    let captionTracks = 0;
-    let activeTracks = 0;
-    let totalCues = 0;
+    const native = countNativeStats(videos);
+    const useCaptured =
+      native.activeTracks === 0 && native.totalCues === 0 && capturedTracks.size > 0;
+    const capTrack = useCaptured ? getSelectedCapturedTrack() : null;
 
-    for (let i = 0; i < videos.length; i++) {
-      const tracks = videos[i].textTracks;
-      if (!tracks) continue;
-      for (let j = 0; j < tracks.length; j++) {
-        const track = tracks[j];
-        if (!isCaptionTrack(track)) continue;
-        captionTracks++;
-        if (track.mode !== 'disabled') {
-          activeTracks++;
-          if (track.cues) totalCues += track.cues.length;
-        }
-      }
-    }
+    const capturedList = Array.from(capturedTracks.values()).map((tr) => ({
+      key: tr.key,
+      label: tr.label,
+      format: tr.format,
+      cueCount: tr.cues.length,
+    }));
 
     return {
       videos: videos.length,
-      captionTracks,
-      activeTracks,
-      totalCues,
+      captionTracks: native.captionTracks,
+      activeTracks: native.activeTracks,
+      totalCues: native.totalCues,
+      sourceMode: useCaptured ? 'captured' : native.activeTracks > 0 ? 'native' : 'none',
+      capturedTracks: capturedList,
+      selectedTrackKey: capTrack ? capTrack.key : null,
+      capturedCueCount: capTrack ? capTrack.cues.length : 0,
+      capturedFormat: capTrack ? capTrack.format : null,
+      hideSiteCaptions,
       offsetMs,
       isTopFrame: window === window.top,
     };
@@ -472,6 +1166,17 @@
       );
     } catch (_) {}
   }
+
+  // Receive intercepted custom JS subtitle files from MAIN-world injector.js
+  window.addEventListener('message', (e) => {
+    if (e.source !== window || !e.data || e.data.__sts !== 'SUB_DATA') return;
+    handleInterceptedSubtitles(e.data);
+  });
+
+  // Handshake so injector.js replays any subtitle files fetched before document_idle.
+  try {
+    window.postMessage({ __sts: 'READY' }, '*');
+  } catch (_) {}
 
   window.addEventListener(
     'keydown',
@@ -519,11 +1224,16 @@
   );
 
   document.addEventListener('fullscreenchange', () => {
-    const el = document.getElementById(TOAST_ID);
+    const toast = document.getElementById(TOAST_ID);
     const host = getToastHost();
-    if (el && host && el.parentNode !== host) {
-      host.appendChild(el);
+    if (toast && host && toast.parentNode !== host) {
+      host.appendChild(toast);
     }
+    const overlay = document.getElementById(OVERLAY_ID);
+    if (overlay && host && overlay.parentNode !== host) {
+      host.appendChild(overlay);
+    }
+    updateCapturedOverlayAndHiding();
   });
 
   chrome.runtime.onMessage.addListener((msg) => {
@@ -540,10 +1250,30 @@
       );
       if (msg.requestId) {
         sendStatus(msg.requestId, {
+          ...getStats(),
           ...stats,
           isTopFrame: window === window.top,
         });
       }
+    } else if (msg.type === 'SUBSYNC_SELECT_TRACK') {
+      if (msg.trackKey && capturedTracks.has(msg.trackKey)) {
+        selectedTrackKey = msg.trackKey;
+        manualTrackSelected = true;
+        capturedStyle = null;
+        verifiedCaptionEls.clear();
+        restoreAllHiddenElements();
+        updateCapturedOverlayAndHiding();
+        sendStatus(msg.requestId, getStats());
+      }
+    } else if (msg.type === 'SUBSYNC_SET_HIDE_SITE') {
+      hideSiteCaptions = Boolean(msg.hide);
+      ensureOverlayLoop();
+      if (!hideSiteCaptions) {
+        restoreAllHiddenElements();
+      } else {
+        updateCapturedOverlayAndHiding();
+      }
+      sendStatus(msg.requestId, getStats());
     } else if (msg.type === 'SUBSYNC_GET_TIMELINE') {
       const info = pickPrimaryVideoAndTimeline();
       if (info.videoCount === 0) return;
@@ -557,7 +1287,9 @@
             cues: info.cues,
             captionTracks: info.captionTracks,
             currentTime: info.video ? info.video.currentTime || 0 : 0,
-            paused: info.video ? Boolean(info.video.paused || info.video.ended) : true,
+            paused: info.video
+              ? Boolean(info.video.paused || info.video.ended)
+              : true,
             playbackRate: info.video ? info.video.playbackRate || 1 : 1,
             currentOffsetMs: offsetMs,
           },

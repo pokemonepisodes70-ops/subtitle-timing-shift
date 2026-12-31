@@ -1,7 +1,7 @@
 # Store Submission Copy-Paste Guide
 
 Upload zip:
-`C:\Users\Kartik Gupta\.gemini\antigravity\scratch\subtitle-timing-shift-v1.2.0.zip`
+`C:\Users\Kartik Gupta\.gemini\antigravity\scratch\subtitle-timing-shift-v1.3.0.zip`
 
 ## 1. Where to publish
 - **Chrome Web Store** (one-time $5 developer fee): https://chrome.google.com/webstore/devconsole
@@ -11,12 +11,12 @@ Upload zip:
 
 ## 2. Host your Privacy Policy (free)
 1. Go to https://gist.github.com/ (or create a public GitHub repo).
-2. Paste `PRIVACY.md` (contact link already set to `https://github.com/pokemonepisodes70-ops`), publish it publicly, and paste its URL into the store's **Privacy Policy URL** field.
+2. Already hosted at `https://github.com/pokemonepisodes70-ops/subtitle-timing-shift/blob/main/PRIVACY.md` — paste that URL into the store's **Privacy Policy URL** field.
 
 ## 3. Store Listing Fields
 - **Name:** `Subtitle Timing Shift`
 - **Short description (already in `manifest.json`):**
-  `Auto-sync or shift any site's HTML5 subtitles locally using live audio analysis. Works inside iframes. Free, no API keys.`
+  `Auto-sync or shift any site's HTML5 or custom subtitles locally using live audio analysis. Works inside iframes. Free.`
 - **Category:** `Accessibility` (or `Productivity` / `Tools`)
 - **Language:** `English`
 - **Full description:**

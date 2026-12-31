@@ -10,11 +10,12 @@ A 100% free, local, zero-dependency Manifest V3 Chrome/Edge/Brave extension that
    *(If you already loaded v1.0, click the circular Reload icon on the extension card.)*
 4. Refresh any open video tab.
 
-## How Auto-Sync Works
-1. Play a video with captions turned **on** (during a dialogue scene works fastest).
+## How Auto-Sync & Custom Player Support Work
+1. Play a video with captions turned **on** (refresh the tab once after installing/updating so the subtitle interceptor loads before the player fetches its captions).
 2. Click the extension icon → **Auto-Sync** (or press **`Alt + Shift + S`**).
+   - Works on **both** native HTML5 `<track>` / `video.textTracks` players **and** custom JS players that fetch `.vtt`/`.srt`/`.ass`/`.ttml`/JSON subtitle files and draw their own HTML overlay (like players where `video.textTracks` is empty).
+   - On custom JS players, shifting or Auto-Sync displays a synced overlay from the site's own intercepted subtitle track and auto-hides the site's original duplicate caption text (toggleable in the popup). Returning offset to `0.00 s` (`\`) restores the site's original display untouched.
    - You can close the popup immediately—analysis continues in the background while you watch.
-   - It captures the tab's audio locally (speech band 300–3200 Hz, piped straight back to your speakers so nothing gets muted) and cross-correlates speech vs. silence against the subtitle cue timeline.
    - Once it gets a **statistically verified** lock (typically **~25–60 s** of dialogue—both halves of the clip must agree, with peak `z ≥ 4.0`), it applies the exact offset, shows a toast right over fullscreen video, **stops capturing audio**, and returns CPU usage to 0%. It will **not** auto-apply unverified guesses.
 3. If you want to search farther than ±30 s, switch the dropdown (`±15 s`, `±30 s`, `±60 s`).
 

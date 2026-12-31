@@ -7,6 +7,9 @@
   const autoSyncStatus = document.getElementById('autoSyncStatus');
   const applySuggestionBtn = document.getElementById('applySuggestionBtn');
   const rangeSelect = document.getElementById('rangeSelect');
+  const capturedControls = document.getElementById('capturedControls');
+  const trackSelect = document.getElementById('trackSelect');
+  const hideSiteToggle = document.getElementById('hideSiteToggle');
   const resetBtn = document.getElementById('resetBtn');
   const deltaButtons = Array.from(document.querySelectorAll('button[data-delta]'));
 
@@ -26,15 +29,7 @@
 
   function setManualEnabled(enabled) {
     resetBtn.disabled = !enabled;
-    applySuggestionBtn.addEventListener('click', () => {
-    if (suggestedOffsetMs === null) return;
-    currentOffsetMs = suggestedOffsetMs;
-    offsetDisplay.textContent = formatOffset(currentOffsetMs);
-    applySuggestionBtn.classList.add('hidden');
-    broadcast('SUBSYNC_SET_OFFSET', { offsetMs: currentOffsetMs });
-  });
-
-  deltaButtons.forEach((btn) => {
+    deltaButtons.forEach((btn) => {
       btn.disabled = !enabled;
     });
   }
@@ -55,7 +50,11 @@
 
   function renderAutoSyncState(data) {
     if (!data) return;
-    if (data.tabId !== undefined && activeTabId !== null && data.tabId !== activeTabId) {
+    if (
+      data.tabId !== undefined &&
+      activeTabId !== null &&
+      data.tabId !== activeTabId
+    ) {
       return;
     }
 
@@ -104,14 +103,18 @@
     let activeTracks = 0;
     let totalCues = 0;
     let chosenOffset = null;
+    let capturedReport = null;
 
     for (const r of frameReports) {
       videos += r.videos;
       captionTracks += r.captionTracks;
       activeTracks += r.activeTracks;
       totalCues += r.totalCues;
-      if (r.activeTracks > 0) {
+      if (r.activeTracks > 0 && r.totalCues > 0) {
         chosenOffset = r.offsetMs;
+      } else if (r.sourceMode === 'captured' && r.capturedCueCount > 0) {
+        capturedReport = r;
+        if (chosenOffset === null) chosenOffset = r.offsetMs;
       } else if (chosenOffset === null && r.videos > 0) {
         chosenOffset = r.offsetMs;
       }
@@ -121,8 +124,32 @@
       currentOffsetMs = chosenOffset;
     }
     offsetDisplay.textContent = formatOffset(currentOffsetMs);
-    hasActiveCues = activeTracks > 0 && totalCues > 0;
+
+    const hasNativeCues = activeTracks > 0 && totalCues > 0;
+    const hasCapturedCues = !hasNativeCues && capturedReport !== null;
+    hasActiveCues = hasNativeCues || hasCapturedCues;
     updateAutoSyncButton();
+
+    if (hasCapturedCues) {
+      capturedControls.classList.remove('hidden');
+      hideSiteToggle.checked = capturedReport.hideSiteCaptions !== false;
+      const tracks = capturedReport.capturedTracks || [];
+      trackSelect.innerHTML = '';
+      if (tracks.length > 1) {
+        trackSelect.classList.remove('hidden');
+        for (const tr of tracks) {
+          const opt = document.createElement('option');
+          opt.value = tr.key;
+          opt.textContent = `${tr.label} (${tr.format.toUpperCase()}, ${tr.cueCount} cues)`;
+          if (tr.key === capturedReport.selectedTrackKey) opt.selected = true;
+          trackSelect.appendChild(opt);
+        }
+      } else {
+        trackSelect.classList.add('hidden');
+      }
+    } else {
+      capturedControls.classList.add('hidden');
+    }
 
     if (videos === 0) {
       setManualEnabled(false);
@@ -134,9 +161,13 @@
 
     setManualEnabled(true);
 
-    if (hasActiveCues) {
+    if (hasNativeCues) {
       statusBox.className = 'status ok';
-      statusBox.textContent = `Ready: ${videos} video${videos === 1 ? '' : 's'}, ${activeTracks} active caption track${activeTracks === 1 ? '' : 's'} (${totalCues} cues).`;
+      statusBox.textContent = `Ready (native): ${videos} video${videos === 1 ? '' : 's'}, ${activeTracks} active track${activeTracks === 1 ? '' : 's'} (${totalCues} cues).`;
+    } else if (hasCapturedCues) {
+      const fmt = (capturedReport.capturedFormat || 'sub').toUpperCase();
+      statusBox.className = 'status ok';
+      statusBox.textContent = `Ready (captured ${fmt}): ${capturedReport.capturedCueCount} cues intercepted from custom player.`;
     } else if (captionTracks > 0 && activeTracks === 0) {
       statusBox.className = 'status warn';
       statusBox.textContent = `Found ${captionTracks} caption track${captionTracks === 1 ? '' : 's'}, currently turned off. Enable captions in the player first.`;
@@ -147,7 +178,7 @@
     } else {
       statusBox.className = 'status warn';
       statusBox.textContent =
-        'Found video, but 0 native HTML5 caption tracks. This site renders captions in custom JS or burns them into the video.';
+        'No native or intercepted subtitle file yet. Reload the page (with CC enabled) so the interceptor catches it, or switch subtitle language once.';
     }
   }
 
@@ -206,7 +237,6 @@
       return;
     }
 
-    // MUST be called synchronously inside the click handler to keep user gesture.
     const maxOffsetSec = Number(rangeSelect.value) || 30;
     chrome.tabCapture.getMediaStreamId({ targetTabId: activeTabId }, (streamId) => {
       if (chrome.runtime.lastError || !streamId) {
@@ -243,6 +273,14 @@
     broadcast('SUBSYNC_SET_OFFSET', { offsetMs: currentOffsetMs });
   });
 
+  trackSelect.addEventListener('change', () => {
+    broadcast('SUBSYNC_SELECT_TRACK', { trackKey: trackSelect.value });
+  });
+
+  hideSiteToggle.addEventListener('change', () => {
+    broadcast('SUBSYNC_SET_HIDE_SITE', { hide: hideSiteToggle.checked });
+  });
+
   deltaButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
       const delta = Number(btn.dataset.delta) || 0;
@@ -262,7 +300,12 @@
 
   resetBtn.addEventListener('click', () => {
     if (autoSyncActive) {
-      chrome.runtime.sendMessage({ target: 'background', type: 'AUTOSYNC_STOP' });
+      chrome.runtime.sendMessage(
+        { target: 'background', type: 'AUTOSYNC_STOP' },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
     }
     currentOffsetMs = 0;
     offsetDisplay.textContent = formatOffset(0);

@@ -6,7 +6,7 @@
 
 ## What the extension accesses (locally only)
 - **Active tab audio (only when you trigger Auto-Sync):** When you click **Auto-Sync** or press `Alt+Shift+S`, the extension uses `chrome.tabCapture` and an offscreen Web Audio API document to measure speech-band energy (`300–3400 Hz`) in real time while piping audio directly back to your speakers. Audio is **never recorded, saved to disk, transcribed, or sent over the network**. Capture stops automatically once sync locks, times out, you click Stop, you press a manual hotkey, or the tab closes/navigates.
-- **HTML5 video caption tracks (`video.textTracks`):** The content script reads cue timestamps and filters pure non-speech tags (e.g., `[music]`) strictly in memory to shift timing earlier or later at your request. It does not store or transmit subtitle text or viewing history.
+- **Subtitle tracks (`video.textTracks` & in-memory subtitle responses):** The extension reads cue timestamps from native HTML5 caption tracks or—for custom JS video players that do not expose `video.textTracks`—reads cloned subtitle file responses (`.vtt`, `.srt`, `.ass`, `.ttml`, JSON arrays) strictly in memory to shift timing earlier/later and run local Auto-Sync. It does **not** alter network requests, and does **not** store or transmit subtitle text, URLs, or viewing history.
 
 ## What we do NOT do
 - No external servers or API calls
