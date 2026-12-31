@@ -442,14 +442,53 @@
     if (el && el.parentNode) el.parentNode.removeChild(el);
   }
 
+  function measureRenderedLineHeight(el) {
+    try {
+      const range = document.createRange();
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const tops = [];
+      let totalH = 0;
+      let count = 0;
+      let node;
+      while ((node = walker.nextNode())) {
+        if (!node.nodeValue || !node.nodeValue.trim()) continue;
+        range.selectNodeContents(node);
+        const rects = range.getClientRects();
+        for (let i = 0; i < rects.length; i++) {
+          const rect = rects[i];
+          if (rect.width < 2 || rect.height < 8) continue;
+          // Group rects on the same visual line.
+          const sameLine = tops.some((y) => Math.abs(y - rect.top) < rect.height * 0.45);
+          if (!sameLine) {
+            tops.push(rect.top);
+            totalH += rect.height;
+            count++;
+          }
+        }
+      }
+      return count > 0 ? totalH / count : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function hasDirectText(el) {
+    if (!el || !el.childNodes) return false;
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const n = el.childNodes[i];
+      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim()) return true;
+    }
+    return false;
+  }
+
   function captureStyleFromElements(video, matchedEls) {
     if (capturedStyle || !video || !matchedEls || matchedEls.length === 0) return;
     const vRect = video.getBoundingClientRect();
     if (vRect.width < 100 || vRect.height < 60) return;
 
-    // Pick the deepest / tightest visible text element (most accurate font & box style).
+    // Prefer tight visible elements with direct text nodes and largest legible rendered font.
     let best = null;
-    let bestScore = Infinity;
+    let bestPriority = -Infinity;
     for (let i = 0; i < matchedEls.length; i++) {
       const el = matchedEls[i];
       if (!el.isConnected || hiddenElements.has(el)) continue;
@@ -459,18 +498,35 @@
       if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) {
         continue;
       }
-      const fs = parseFloat(cs.fontSize);
-      if (!Number.isFinite(fs) || fs < 12 || fs > 96) continue;
-      const area = r.width * r.height;
-      // Prefer inner elements with smaller area so we match the actual cue text span/p.
-      if (area < bestScore) {
-        bestScore = area;
-        best = { el, r, cs, fs };
+      const cssFs = parseFloat(cs.fontSize);
+      if (!Number.isFinite(cssFs) || cssFs < 10 || cssFs > 120) continue;
+
+      // Measure actual on-screen text height so CSS transform: scale() / zoom are captured!
+      const renderedLineH = measureRenderedLineHeight(el);
+      let lineHeightRatio = 1.25;
+      if (cs.lineHeight && cs.lineHeight.endsWith('px')) {
+        const lhPx = parseFloat(cs.lineHeight);
+        if (Number.isFinite(lhPx) && lhPx > 0 && cssFs > 0) {
+          lineHeightRatio = Math.max(1.05, Math.min(1.65, lhPx / cssFs));
+        }
+      }
+      const visualFs =
+        renderedLineH > 0
+          ? Math.max(cssFs, renderedLineH / lineHeightRatio)
+          : cssFs;
+
+      const direct = hasDirectText(el) ? 1000 : 0;
+      const tight = r.height <= vRect.height * 0.42 ? 200 : 0;
+      const score = direct + tight + visualFs - r.width * r.height * 0.0001;
+
+      if (score > bestPriority) {
+        bestPriority = score;
+        best = { el, r, cs, visualFs, lineHeightRatio };
       }
     }
     if (!best) return;
 
-    const { r, cs, fs } = best;
+    const { r, cs, visualFs, lineHeightRatio } = best;
     const isTight = r.height <= vRect.height * 0.42;
     const bg = cs.backgroundColor || '';
     const hasBg =
@@ -479,26 +535,22 @@
       bg !== 'transparent' &&
       !/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)/i.test(bg);
 
-    let lineHeight = cs.lineHeight;
-    if (lineHeight && lineHeight.endsWith('px')) {
-      const lhPx = parseFloat(lineHeight);
-      if (Number.isFinite(lhPx) && lhPx > 0) {
-        lineHeight = String(+(lhPx / fs).toFixed(3));
-      }
-    }
+    // Guard against unscaled / inherited tiny default font-size (e.g., 16px on 1080p).
+    const rawRatio = visualFs / vRect.height;
+    const fontSizeRatio = Math.max(0.036, Math.min(0.085, rawRatio));
 
     const rawBottomRatio = (vRect.bottom - r.bottom) / vRect.height;
     const bottomRatio =
-      isTight && Number.isFinite(rawBottomRatio) && rawBottomRatio >= 0.01 && rawBottomRatio <= 0.35
+      isTight && Number.isFinite(rawBottomRatio) && rawBottomRatio >= 0.06 && rawBottomRatio <= 0.32
         ? rawBottomRatio
         : null;
 
     capturedStyle = {
       fontFamily: cs.fontFamily || '',
-      fontSizeRatio: fs / vRect.height,
+      fontSizeRatio,
       fontWeight: cs.fontWeight || '600',
       fontStyle: cs.fontStyle || 'normal',
-      lineHeight: lineHeight || '1.28',
+      lineHeight: String(+lineHeightRatio.toFixed(3)),
       letterSpacing: cs.letterSpacing || 'normal',
       color: cs.color || '#ffffff',
       textShadow: cs.textShadow || '',
@@ -544,11 +596,11 @@
       const s = capturedStyle;
 
       if (s) {
-        const fontSize = Math.max(13, Math.min(64, Math.round(r.height * s.fontSizeRatio)));
+        const fontSize = Math.max(18, Math.min(68, Math.round(r.height * s.fontSizeRatio)));
         const bottomPad =
           s.bottomRatio !== null
-            ? Math.max(10, Math.round(r.height * s.bottomRatio))
-            : Math.max(24, Math.round(r.height * 0.105));
+            ? Math.max(24, Math.round(r.height * s.bottomRatio))
+            : Math.max(32, Math.round(r.height * 0.105));
         el.style.fontFamily = s.fontFamily;
         el.style.fontSize = `${fontSize}px`;
         el.style.fontWeight = s.fontWeight;
