@@ -106,7 +106,7 @@ select {
 }
 
 .hidden {
-  display: none;
+  display: none !important;
 }
 
 button.suggestion {
@@ -240,6 +240,53 @@ button.reset {
   font-size: 10.5px;
   color: #94a3b8;
   text-align: right;
+}
+
+.drift-row {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr 1fr 1.25fr;
+  align-items: center;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.drift-label {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-right: 2px;
+}
+
+button.mini {
+  padding: 4px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+button.mini.active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+}
+
+button.mini.mark {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+}
+
+button.mini.mark.pending {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.rate-info {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #7dd3fc;
+  text-align: center;
 }
 
 .shortcuts {

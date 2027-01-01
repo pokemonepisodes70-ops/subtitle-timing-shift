@@ -9,9 +9,14 @@
   const rangeSelect = document.getElementById('rangeSelect');
   const capturedControls = document.getElementById('capturedControls');
   const trackSelect = document.getElementById('trackSelect');
+  const forceOverlayRow = document.getElementById('forceOverlayRow');
+  const forceOverlayToggle = document.getElementById('forceOverlayToggle');
   const hideSiteToggle = document.getElementById('hideSiteToggle');
   const posSlider = document.getElementById('posSlider');
   const posVal = document.getElementById('posVal');
+  const rateButtons = Array.from(document.querySelectorAll('button[data-rate]'));
+  const markSyncBtn = document.getElementById('markSyncBtn');
+  const rateInfo = document.getElementById('rateInfo');
   const resetBtn = document.getElementById('resetBtn');
   const deltaButtons = Array.from(document.querySelectorAll('button[data-delta]'));
 
@@ -106,6 +111,7 @@
     let totalCues = 0;
     let chosenOffset = null;
     let capturedReport = null;
+    let activeReport = null;
 
     for (const r of frameReports) {
       videos += r.videos;
@@ -113,9 +119,11 @@
       activeTracks += r.activeTracks;
       totalCues += r.totalCues;
       if (r.activeTracks > 0 && r.totalCues > 0) {
+        activeReport = r;
         chosenOffset = r.offsetMs;
       } else if (r.sourceMode === 'captured' && r.capturedCueCount > 0) {
         capturedReport = r;
+        if (!activeReport) activeReport = r;
         if (chosenOffset === null) chosenOffset = r.offsetMs;
       } else if (chosenOffset === null && r.videos > 0) {
         chosenOffset = r.offsetMs;
@@ -132,15 +140,42 @@
     hasActiveCues = hasNativeCues || hasCapturedCues;
     updateAutoSyncButton();
 
-    if (hasCapturedCues) {
+    if (hasActiveCues && activeReport) {
       capturedControls.classList.remove('hidden');
-      hideSiteToggle.checked = capturedReport.hideSiteCaptions !== false;
+      hideSiteToggle.checked = activeReport.hideSiteCaptions !== false;
       const pct = Math.round(
-        typeof capturedReport.bottomPct === 'number' ? capturedReport.bottomPct : 12
+        typeof activeReport.bottomPct === 'number' ? activeReport.bottomPct : 12
       );
       posSlider.value = String(pct);
       posVal.textContent = `${pct}%`;
-      const tracks = capturedReport.capturedTracks || [];
+
+      const curRate = typeof activeReport.subRate === 'number' ? activeReport.subRate : 1;
+      rateButtons.forEach((btn) => {
+        const r = Number(btn.dataset.rate);
+        btn.classList.toggle('active', Math.abs(r - curRate) < 0.002);
+      });
+      if (activeReport.markATime) {
+        markSyncBtn.textContent = `Mark B (${activeReport.markATime})`;
+        markSyncBtn.classList.add('pending');
+      } else {
+        markSyncBtn.textContent = 'Mark A';
+        markSyncBtn.classList.remove('pending');
+      }
+      if (Math.abs(curRate - 1) >= 0.0005) {
+        rateInfo.textContent = `Active drift speed: ${curRate.toFixed(4)}×`;
+        rateInfo.classList.remove('hidden');
+      } else {
+        rateInfo.classList.add('hidden');
+      }
+
+      if (hasNativeCues) {
+        forceOverlayRow.classList.remove('hidden');
+        forceOverlayToggle.checked = Boolean(activeReport.forceOverlayMode);
+      } else {
+        forceOverlayRow.classList.add('hidden');
+      }
+
+      const tracks = hasCapturedCues ? capturedReport.capturedTracks || [] : [];
       trackSelect.innerHTML = '';
       if (tracks.length > 1) {
         trackSelect.classList.remove('hidden');
@@ -156,6 +191,8 @@
       }
     } else {
       capturedControls.classList.add('hidden');
+      trackSelect.classList.add('hidden');
+      forceOverlayRow.classList.add('hidden');
     }
 
     if (videos === 0) {
@@ -170,7 +207,8 @@
 
     if (hasNativeCues) {
       statusBox.className = 'status ok';
-      statusBox.textContent = `Ready (native): ${videos} video${videos === 1 ? '' : 's'}, ${activeTracks} active track${activeTracks === 1 ? '' : 's'} (${totalCues} cues).`;
+      const ovLabel = activeReport && activeReport.overlayActive ? ' + overlay' : '';
+      statusBox.textContent = `Ready (native${ovLabel}): ${videos} video${videos === 1 ? '' : 's'}, ${activeTracks} active track${activeTracks === 1 ? '' : 's'} (${totalCues} cues).`;
     } else if (hasCapturedCues) {
       const fmt = (capturedReport.capturedFormat || 'sub').toUpperCase();
       statusBox.className = 'status ok';
@@ -284,6 +322,10 @@
     broadcast('SUBSYNC_SELECT_TRACK', { trackKey: trackSelect.value });
   });
 
+  forceOverlayToggle.addEventListener('change', () => {
+    broadcast('SUBSYNC_SET_FORCE_OVERLAY', { enabled: forceOverlayToggle.checked });
+  });
+
   hideSiteToggle.addEventListener('change', () => {
     broadcast('SUBSYNC_SET_HIDE_SITE', { hide: hideSiteToggle.checked });
   });
@@ -292,6 +334,17 @@
     const pct = Number(posSlider.value) || 12;
     posVal.textContent = `${pct}%`;
     broadcast('SUBSYNC_SET_BOTTOM_PCT', { bottomPct: pct });
+  });
+
+  rateButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const rate = Number(btn.dataset.rate) || 1;
+      broadcast('SUBSYNC_SET_RATE', { rate });
+    });
+  });
+
+  markSyncBtn.addEventListener('click', () => {
+    broadcast('SUBSYNC_MARK_SYNC');
   });
 
   deltaButtons.forEach((btn) => {
@@ -322,7 +375,7 @@
     }
     currentOffsetMs = 0;
     offsetDisplay.textContent = formatOffset(0);
-    broadcast('SUBSYNC_SET_OFFSET', { offsetMs: 0 });
+    broadcast('SUBSYNC_SET_OFFSET', { offsetMs: 0, resetAll: true });
   });
 
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {

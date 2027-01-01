@@ -42,7 +42,11 @@
       </section>
 
       <section id="capturedControls" class="captured hidden">
-        <select id="trackSelect" title="Captured subtitle track"></select>
+        <select id="trackSelect" class="hidden" title="Captured subtitle track"></select>
+        <label id="forceOverlayRow" class="toggle hidden">
+          <input id="forceOverlayToggle" type="checkbox" />
+          <span>Force overlay mode (use if player ignores shifts)</span>
+        </label>
         <label class="toggle">
           <input id="hideSiteToggle" type="checkbox" checked />
           <span>Hide site's original captions while shifted</span>
@@ -52,6 +56,14 @@
           <input id="posSlider" type="range" min="4" max="30" step="1" value="12" />
           <span id="posVal" class="pos-val">12%</span>
         </label>
+        <div class="drift-row">
+          <span class="drift-label">FPS</span>
+          <button data-rate="0.95904" class="mini" title="Subtitles drift late (23.976 / 25 fps)">0.959&times;</button>
+          <button data-rate="1" class="mini active" title="Normal speed">1.000&times;</button>
+          <button data-rate="1.04271" class="mini" title="Subtitles drift early (25 / 23.976 fps)">1.043&times;</button>
+          <button id="markSyncBtn" class="mini mark" title="Click once when synced (Mark A), adjust later when drifted, click again (Mark B) to auto-lock speed">Mark A</button>
+        </div>
+        <div id="rateInfo" class="rate-info hidden"></div>
       </section>
 
       <section class="shortcuts">

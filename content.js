@@ -11,20 +11,28 @@
   const OVERLAY_ID = '__sts_overlay__';
   const RESYNC_INTERVAL_MS = 600;
   const TICK_INTERVAL_MS = 100;
-  const OVERLAY_INTERVAL_MS = 50;
+  const OVERLAY_INTERVAL_MS = 120;
+  const DOM_OBSERVER_DEBOUNCE_MS = 150;
+  const VIDEO_CACHE_TTL_MS = 2000;
   const CAPTION_KINDS = new Set(['', 'subtitles', 'captions']);
   const INTERACTIVE_SEL = 'button, input, select, textarea, video, audio, svg, a, iframe';
 
   let offsetMs = 0;
+  let subRate = 1; // videoTime = origTime * subRate + offsetMs/1000
+  let syncPointA = null; // { t, orig }
   let toastTimer = null;
   let resyncTimer = null;
   let tickTimer = null;
   let tickSessionId = null;
   let overlayTimer = null;
   let domObserver = null;
+  let domDebounceTimer = null;
   let mutatingSelf = false;
   let trackMatchTick = 0;
+  let lastDomHideScanAt = 0;
   let lastExportedCueCount = 0;
+  let cachedVideos = [];
+  let cachedVideosAt = 0;
 
   const originalCues = new WeakMap(); // TextTrackCue -> { start, end }
   const boundTracks = new WeakSet();
@@ -35,8 +43,38 @@
   let selectedTrackKey = null;
   let manualTrackSelected = false;
   let hideSiteCaptions = true;
+  let forceOverlayMode = false;
+  let nativeOverlayCache = { track: null, count: 0, cues: [] };
+  const VOLATILE_QUERY_PARAMS = new Set([
+    'play',
+    'autoplay',
+    't',
+    'time',
+    'pos',
+    'resume',
+    'start',
+    'muted',
+  ]);
+
+  function getEpisodeKey() {
+    try {
+      const u = new URL(location.href);
+      const kept = [];
+      u.searchParams.forEach((v, k) => {
+        if (!VOLATILE_QUERY_PARAMS.has(k.toLowerCase())) {
+          kept.push([k, v]);
+        }
+      });
+      kept.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+      const qs = kept.map(([k, v]) => `${k}=${v}`).join('&');
+      return `${u.origin}${u.pathname}${qs ? '?' + qs : ''}`;
+    } catch (_) {
+      return location.href.split('#')[0].split('?')[0];
+    }
+  }
+
   let customBottomPct = null; // null = auto (clamped 9-14%, default 12%)
-  let lastPageUrl = location.href;
+  let lastPageUrl = getEpisodeKey();
 
   const savedStyles = new WeakMap(); // Element -> { opacity, opacityP, visibility, visibilityP }
   const hiddenElements = new Set(); // Elements currently hidden by us
@@ -79,8 +117,19 @@
     return out;
   }
 
-  function getAllVideos() {
-    return collectVideos(document, []);
+  function getAllVideos(forceRefresh = false) {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      cachedVideos.length > 0 &&
+      now - cachedVideosAt < VIDEO_CACHE_TTL_MS &&
+      cachedVideos.every((v) => v && v.isConnected !== false)
+    ) {
+      return cachedVideos;
+    }
+    cachedVideos = collectVideos(document, []);
+    cachedVideosAt = now;
+    return cachedVideos;
   }
 
   function isCaptionTrack(track) {
@@ -141,7 +190,7 @@
     const cueList = track.cues;
     if (!cueList || cueList.length === 0) return 0;
 
-    if (offsetMs === 0 && !forceZeroPass) return cueList.length;
+    if (offsetMs === 0 && Math.abs(subRate - 1) < 1e-5 && !forceZeroPass) return cueList.length;
 
     const cues = Array.from(cueList);
     const shiftSec = offsetMs / 1000;
@@ -149,8 +198,8 @@
     for (let i = 0; i < cues.length; i++) {
       const cue = cues[i];
       const orig = getOrigTimes(cue);
-      const rawStart = orig.start + shiftSec;
-      const rawEnd = orig.end + shiftSec;
+      const rawStart = orig.start * subRate + shiftSec;
+      const rawEnd = orig.end * subRate + shiftSec;
 
       if (rawEnd <= 0) {
         shiftCueSafely(cue, 0, 0);
@@ -162,11 +211,22 @@
     return cues.length;
   }
 
+  function isTransformActive() {
+    return offsetMs !== 0 || Math.abs(subRate - 1) >= 1e-5;
+  }
+
+  function formatClock(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, '0')}`;
+  }
+
   function bindTrackEvents(track) {
     if (!track || boundTracks.has(track)) return;
     boundTracks.add(track);
     track.addEventListener('cuechange', () => {
-      if (offsetMs !== 0) {
+      if (isTransformActive()) {
         applyOffsetToTrack(track);
       }
     });
@@ -181,16 +241,16 @@
       tracks.addEventListener('addtrack', (e) => {
         if (e.track) {
           bindTrackEvents(e.track);
-          if (offsetMs !== 0) applyOffsetToTrack(e.track);
+          if (isTransformActive()) applyOffsetToTrack(e.track);
         }
       });
       tracks.addEventListener('change', () => {
-        if (offsetMs !== 0) applyOffsetToAll(false);
+        if (isTransformActive()) applyOffsetToAll(false);
       });
     }
 
     video.addEventListener('loadedmetadata', () => {
-      if (offsetMs !== 0) applyOffsetToAll(false);
+      if (isTransformActive()) applyOffsetToAll(false);
     });
   }
 
@@ -483,6 +543,24 @@
     return false;
   }
 
+  function colorLuminance(cssColor) {
+    if (!cssColor || typeof cssColor !== 'string') return 255;
+    const m = cssColor.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return 255;
+    const a = m[4] !== undefined ? Number(m[4]) : 1;
+    if (a < 0.2) return 255;
+    return 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+  }
+
+  function hasLightBackground(bg) {
+    if (!bg || bg === 'transparent') return false;
+    const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return false;
+    const a = m[4] !== undefined ? Number(m[4]) : 1;
+    if (a < 0.45) return false;
+    return 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]) > 140;
+  }
+
   function captureStyleFromElements(video, matchedEls) {
     if (capturedStyle || !video || !matchedEls || matchedEls.length === 0) return;
     const vRect = video.getBoundingClientRect();
@@ -548,18 +626,33 @@
         ? rawBottomRatio
         : 0.12;
 
+    const rawColor = cs.color || '#ffffff';
+    const rawLum = colorLuminance(rawColor);
+    const hasLightBg = hasBg && hasLightBackground(bg);
+    const suspiciousDarkText = rawLum < 115 && !hasLightBg;
+    const safeColor = suspiciousDarkText ? '#ffffff' : rawColor;
+
+    const defaultShadow =
+      '0 0 4px rgba(0,0,0,0.95), 0 2px 6px rgba(0,0,0,0.95), 1px 1px 2px rgba(0,0,0,0.95), -1px -1px 2px rgba(0,0,0,0.95)';
+    const rawShadow = cs.textShadow && cs.textShadow !== 'none' ? cs.textShadow : '';
+    const safeShadow = suspiciousDarkText
+      ? defaultShadow
+      : rawShadow || (hasLightBg ? 'none' : defaultShadow);
+
     capturedStyle = {
-      fontFamily: cs.fontFamily || '',
+      fontFamily: suspiciousDarkText
+        ? 'system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif'
+        : cs.fontFamily || '',
       fontSizeRatio,
-      fontWeight: cs.fontWeight || '600',
+      fontWeight: suspiciousDarkText ? '500' : cs.fontWeight || '500',
       fontStyle: cs.fontStyle || 'normal',
       lineHeight: String(+lineHeightRatio.toFixed(3)),
       letterSpacing: cs.letterSpacing || 'normal',
-      color: cs.color || '#ffffff',
-      textShadow: cs.textShadow || '',
-      webkitTextStroke: cs.webkitTextStroke || '',
-      webkitTextStrokeWidth: cs.webkitTextStrokeWidth || '',
-      webkitTextStrokeColor: cs.webkitTextStrokeColor || '',
+      color: safeColor,
+      textShadow: safeShadow,
+      webkitTextStroke: suspiciousDarkText ? '' : cs.webkitTextStroke || '',
+      webkitTextStrokeWidth: suspiciousDarkText ? '' : cs.webkitTextStrokeWidth || '',
+      webkitTextStrokeColor: suspiciousDarkText ? '' : cs.webkitTextStrokeColor || '',
       textAlign: cs.textAlign === 'left' || cs.textAlign === 'right' ? cs.textAlign : 'center',
       textTransform: cs.textTransform || 'none',
       backgroundColor: hasBg ? bg : 'transparent',
@@ -619,6 +712,7 @@
         el.style.webkitTextStroke = s.webkitTextStroke;
         el.style.webkitTextStrokeWidth = s.webkitTextStrokeWidth;
         el.style.webkitTextStrokeColor = s.webkitTextStrokeColor;
+        el.style.paintOrder = 'stroke fill';
         el.style.textAlign = s.textAlign;
         el.style.textTransform = s.textTransform;
         el.style.backgroundColor = s.backgroundColor;
@@ -709,48 +803,106 @@
     selectedTrackKey = null;
     manualTrackSelected = false;
     capturedStyle = null;
+    nativeOverlayCache = { track: null, count: 0, cues: [] };
+    cachedVideos = [];
+    cachedVideosAt = 0;
     offsetMs = 0;
+    subRate = 1;
+    syncPointA = null;
     ensureOverlayLoop();
     ensureResyncLoop();
   }
 
   function checkSpaNavigation() {
-    if (location.href !== lastPageUrl) {
-      lastPageUrl = location.href;
+    const key = getEpisodeKey();
+    if (key !== lastPageUrl) {
+      lastPageUrl = key;
       resetForSpaNavigation();
       return true;
     }
     return false;
   }
 
+  function getNativeOverlayTrack(videos) {
+    let bestTrack = null;
+    let bestCount = 0;
+    for (let i = 0; i < videos.length; i++) {
+      const tracks = videos[i].textTracks;
+      if (!tracks) continue;
+      for (let j = 0; j < tracks.length; j++) {
+        const track = tracks[j];
+        if (!isCaptionTrack(track) || track.mode === 'disabled' || !track.cues) continue;
+        if (track.cues.length > bestCount) {
+          bestCount = track.cues.length;
+          bestTrack = track;
+        }
+      }
+    }
+    if (!bestTrack || bestCount === 0) return null;
+
+    // Real O(1) cache: skip copying & sorting all cues unless track or cue count changed!
+    if (nativeOverlayCache.track === bestTrack && nativeOverlayCache.count === bestCount) {
+      return nativeOverlayCache.cues.length > 0
+        ? { key: 'native', cues: nativeOverlayCache.cues, format: 'native', domHits: 1 }
+        : null;
+    }
+
+    const snap = Array.from(bestTrack.cues);
+    const list = [];
+    for (let k = 0; k < snap.length; k++) {
+      const cue = snap[k];
+      const orig = getOrigTimes(cue);
+      const rawText = typeof cue.text === 'string' ? cue.text : '';
+      const text = rawText.replace(/<[^>]*>/g, '').trim();
+      if (orig.end > orig.start && text) {
+        list.push({ start: orig.start, end: orig.end, text });
+      }
+    }
+    list.sort((a, b) => a.start - b.start);
+    nativeOverlayCache = { track: bestTrack, count: bestCount, cues: list };
+    return list.length > 0
+      ? { key: 'native', cues: list, format: 'native', domHits: 1 }
+      : null;
+  }
+
   function updateCapturedOverlayAndHiding() {
     if (checkSpaNavigation()) return;
     const videos = getAllVideos();
     const native = countNativeStats(videos);
-    const useCaptured = native.activeTracks === 0 && native.totalCues === 0 && capturedTracks.size > 0;
+    const hasNativeCues = native.totalCues > 0;
+    const useCaptured = !hasNativeCues && capturedTracks.size > 0;
 
-    if (!useCaptured || offsetMs === 0) {
+    const video = pickPrimaryVideo();
+    const activeTransform = isTransformActive();
+
+    // Only layer our overlay over a native video.textTracks player when the user
+    // explicitly checks "Force overlay mode" (prevents 1-frame transition false triggers
+    // from doubling already-shifted native captions).
+    const useNativeOverlay = hasNativeCues && forceOverlayMode;
+    const useAnyOverlay = useCaptured || useNativeOverlay;
+
+    if (!useAnyOverlay || !activeTransform) {
       removeOverlay();
       restoreAllHiddenElements();
-      // Still passively identify which captured track matches the player's DOM.
       if (useCaptured && trackMatchTick++ % 10 === 0) {
-        autoDetectActiveCapturedTrack(pickPrimaryVideo());
+        autoDetectActiveCapturedTrack(video);
       }
       return;
     }
 
-    const video = pickPrimaryVideo();
     if (!video) {
       removeOverlay();
       restoreAllHiddenElements();
       return;
     }
 
-    if (trackMatchTick++ % 12 === 0) {
+    if (useCaptured && trackMatchTick++ % 12 === 0) {
       autoDetectActiveCapturedTrack(video);
     }
 
-    const track = getSelectedCapturedTrack();
+    const track = useNativeOverlay
+      ? getNativeOverlayTrack(videos)
+      : getSelectedCapturedTrack();
     if (!track) {
       removeOverlay();
       restoreAllHiddenElements();
@@ -760,8 +912,8 @@
     const t = video.currentTime || 0;
     const shiftSec = offsetMs / 1000;
 
-    // 1. Render shifted subtitle text from the site's own captured cues (deduped).
-    const shiftedCues = getActiveCuesForTrack(track, t - shiftSec, 0);
+    // 1. Render shifted/scaled subtitle text (inverse of videoTime = orig * subRate + shiftSec).
+    const shiftedCues = getActiveCuesForTrack(track, (t - shiftSec) / subRate, 0);
     const uniqueTexts = [];
     const seenNorms = new Set();
     for (let i = 0; i < shiftedCues.length; i++) {
@@ -797,40 +949,54 @@
       hideElement(el);
     }
 
-    const origCues = getActiveCuesForTrack(track, t, 0.7);
-    const origNorms = origCues.map((c) => normalizeText(c.text)).filter((s) => s.length >= 2);
-    if (origNorms.length > 0) {
-      const matchedEls = findMatchingSiteCaptionElements(video, origNorms);
-      // Capture visual styling BEFORE hiding the site's element.
-      if (!capturedStyle && matchedEls.length > 0) {
-        captureStyleFromElements(video, matchedEls);
-      }
-      for (let i = 0; i < matchedEls.length; i++) {
-        const el = matchedEls[i];
-        verifiedCaptionEls.add(el);
-        hideElement(el);
-        // If parent looks strictly like a caption container, keep it hidden across cue swaps.
-        const parent = el.parentElement;
-        if (
-          parent &&
-          parent !== document.body &&
-          parent !== document.documentElement &&
-          (!parent.querySelector || !parent.querySelector(INTERACTIVE_SEL)) &&
-          hasOnlyCaptionLikeClass(parent)
-        ) {
-          verifiedCaptionEls.add(parent);
-          hideElement(parent);
+    const nowScan = Date.now();
+    // Skip expensive full-DOM scan if caption container is already verified & hidden,
+    // except once every 700 ms as a safety sweep.
+    const shouldScanDom =
+      verifiedCaptionEls.size === 0 || nowScan - lastDomHideScanAt >= 700;
+    if (shouldScanDom) {
+      lastDomHideScanAt = nowScan;
+      const origCues = getActiveCuesForTrack(track, t, 0.7);
+      const origNorms = origCues.map((c) => normalizeText(c.text)).filter((s) => s.length >= 2);
+      if (origNorms.length > 0) {
+        const matchedEls = findMatchingSiteCaptionElements(video, origNorms);
+        // Capture visual styling BEFORE hiding the site's element.
+        if (!capturedStyle && matchedEls.length > 0) {
+          captureStyleFromElements(video, matchedEls);
+        }
+        for (let i = 0; i < matchedEls.length; i++) {
+          const el = matchedEls[i];
+          verifiedCaptionEls.add(el);
+          hideElement(el);
+          const parent = el.parentElement;
+          if (
+            parent &&
+            parent !== document.body &&
+            parent !== document.documentElement &&
+            (!parent.querySelector || !parent.querySelector(INTERACTIVE_SEL)) &&
+            hasOnlyCaptionLikeClass(parent)
+          ) {
+            verifiedCaptionEls.add(parent);
+            hideElement(parent);
+          }
         }
       }
     }
   }
 
   function ensureDomObserver() {
-    const needsObserver = capturedTracks.size > 0 && hideSiteCaptions && offsetMs !== 0;
+    const hasAnyOverlay = capturedTracks.size > 0 || forceOverlayMode;
+    const needsObserver = hasAnyOverlay && hideSiteCaptions && isTransformActive();
     if (needsObserver && !domObserver && typeof MutationObserver === 'function') {
       domObserver = new MutationObserver(() => {
-        if (mutatingSelf || offsetMs === 0 || !hideSiteCaptions) return;
-        updateCapturedOverlayAndHiding();
+        if (mutatingSelf || !isTransformActive() || !hideSiteCaptions) return;
+        if (domDebounceTimer !== null) return;
+        domDebounceTimer = setTimeout(() => {
+          domDebounceTimer = null;
+          if (mutatingSelf || !isTransformActive() || !hideSiteCaptions) return;
+          lastDomHideScanAt = 0;
+          updateCapturedOverlayAndHiding();
+        }, DOM_OBSERVER_DEBOUNCE_MS);
       });
       domObserver.observe(document.documentElement, {
         childList: true,
@@ -840,12 +1006,16 @@
     } else if (!needsObserver && domObserver) {
       domObserver.disconnect();
       domObserver = null;
+      if (domDebounceTimer !== null) {
+        clearTimeout(domDebounceTimer);
+        domDebounceTimer = null;
+      }
     }
   }
 
   function ensureOverlayLoop() {
     ensureDomObserver();
-    const needsLoop = capturedTracks.size > 0;
+    const needsLoop = capturedTracks.size > 0 || isTransformActive() || forceOverlayMode;
     if (needsLoop && overlayTimer === null) {
       overlayTimer = setInterval(updateCapturedOverlayAndHiding, OVERLAY_INTERVAL_MS);
     } else if (!needsLoop && overlayTimer !== null) {
@@ -965,7 +1135,7 @@
       }
     }
 
-    const useCaptured = activeTracks === 0 && totalCues === 0 && capturedTracks.size > 0;
+    const useCaptured = totalCues === 0 && capturedTracks.size > 0;
     const capTrack = useCaptured ? getSelectedCapturedTrack() : null;
     updateCapturedOverlayAndHiding();
 
@@ -974,7 +1144,7 @@
       captionTracks,
       activeTracks,
       totalCues,
-      sourceMode: useCaptured ? 'captured' : activeTracks > 0 ? 'native' : 'none',
+      sourceMode: useCaptured ? 'captured' : totalCues > 0 ? 'native' : 'none',
       capturedTrackCount: capturedTracks.size,
       capturedCueCount: capTrack ? capTrack.cues.length : 0,
       capturedFormat: capTrack ? capTrack.format : null,
@@ -983,16 +1153,16 @@
   }
 
   function ensureResyncLoop() {
-    if (offsetMs !== 0 && resyncTimer === null) {
+    if (isTransformActive() && resyncTimer === null) {
       resyncTimer = setInterval(() => {
-        if (offsetMs === 0) {
+        if (!isTransformActive()) {
           clearInterval(resyncTimer);
           resyncTimer = null;
           return;
         }
         applyOffsetToAll(false);
       }, RESYNC_INTERVAL_MS);
-    } else if (offsetMs === 0 && resyncTimer !== null) {
+    } else if (!isTransformActive() && resyncTimer !== null) {
       clearInterval(resyncTimer);
       resyncTimer = null;
     }
@@ -1045,10 +1215,14 @@
     }, 1500);
   }
 
-  function setOffset(newOffsetMs, shouldToast = true, customToast = null) {
-    const prev = offsetMs;
+  function setOffset(newOffsetMs, shouldToast = true, customToast = null, resetAll = false) {
+    const wasActive = isTransformActive();
     offsetMs = Math.round(newOffsetMs);
-    const forceZeroPass = offsetMs === 0 && prev !== 0;
+    if (resetAll) {
+      subRate = 1;
+      syncPointA = null;
+    }
+    const forceZeroPass = !isTransformActive() && wasActive;
     const stats = applyOffsetToAll(forceZeroPass);
     ensureOverlayLoop();
     ensureResyncLoop();
@@ -1056,10 +1230,12 @@
     if (customToast) {
       showToast(customToast, false);
     } else if (shouldToast && stats.videos > 0) {
+      const rateSuffix =
+        Math.abs(subRate - 1) >= 1e-4 ? ` • ${subRate.toFixed(3)}×` : '';
       if (stats.sourceMode === 'captured') {
         const direction =
           offsetMs > 0 ? 'later' : offsetMs < 0 ? 'earlier' : 'original';
-        showToast(`Subtitles: ${formatOffset(offsetMs)} (${direction}, overlay)`);
+        showToast(`Subtitles: ${formatOffset(offsetMs)} (${direction}, overlay)${rateSuffix}`);
       } else if (stats.captionTracks === 0) {
         showToast(
           `Subtitles: ${formatOffset(offsetMs)} (no tracks detected — refresh?)`,
@@ -1073,11 +1249,68 @@
       } else {
         const direction =
           offsetMs > 0 ? 'later' : offsetMs < 0 ? 'earlier' : 'synced';
-        showToast(`Subtitles: ${formatOffset(offsetMs)} (${direction})`);
+        showToast(`Subtitles: ${formatOffset(offsetMs)} (${direction})${rateSuffix}`);
       }
     }
 
     return stats;
+  }
+
+  function setRatePivoted(newRateRaw) {
+    const newRate = Math.max(0.8, Math.min(1.25, Number(newRateRaw) || 1));
+    const video = pickPrimaryVideo();
+    const oldRate = subRate;
+    const oldShiftSec = offsetMs / 1000;
+    let newOffsetMs = offsetMs;
+    if (video && Number.isFinite(video.currentTime)) {
+      const t = video.currentTime;
+      // Keep the subtitle at the current playback time locked while changing slope.
+      const origNow = (t - oldShiftSec) / oldRate;
+      newOffsetMs = Math.round((t - newRate * origNow) * 1000);
+    }
+    subRate = newRate;
+    return setOffset(
+      newOffsetMs,
+      true,
+      `Speed: ${newRate.toFixed(3)}× (offset ${formatOffset(newOffsetMs)})`
+    );
+  }
+
+  function markSyncPoint() {
+    const video = pickPrimaryVideo();
+    if (!video || !Number.isFinite(video.currentTime)) return getStats();
+    const t = video.currentTime;
+    const orig = (t - offsetMs / 1000) / subRate;
+
+    if (!syncPointA) {
+      syncPointA = { t, orig };
+      showToast(`Mark A saved at ${formatClock(t)} — adjust later & click Mark B`);
+      return getStats();
+    }
+
+    const dOrig = orig - syncPointA.orig;
+    const dT = t - syncPointA.t;
+    if (Math.abs(dOrig) < 15 || Math.abs(dT) < 15) {
+      showToast('Wait at least 15 s after Mark A before marking B', true);
+      return getStats();
+    }
+
+    const solvedRate = dT / dOrig;
+    if (!Number.isFinite(solvedRate) || solvedRate < 0.8 || solvedRate > 1.25) {
+      syncPointA = null;
+      showToast(`Invalid drift ratio (${solvedRate.toFixed(3)}×) — cleared Mark A`, true);
+      return getStats();
+    }
+
+    const solvedOffsetMs = Math.round((syncPointA.t - solvedRate * syncPointA.orig) * 1000);
+    subRate = solvedRate;
+    syncPointA = null;
+    setOffset(
+      solvedOffsetMs,
+      true,
+      `Drift locked: ${solvedRate.toFixed(4)}× (offset ${formatOffset(solvedOffsetMs)})`
+    );
+    return getStats();
   }
 
   function pickPrimaryVideoAndTimeline() {
@@ -1234,8 +1467,7 @@
     checkSpaNavigation();
     const videos = getAllVideos();
     const native = countNativeStats(videos);
-    const useCaptured =
-      native.activeTracks === 0 && native.totalCues === 0 && capturedTracks.size > 0;
+    const useCaptured = native.totalCues === 0 && capturedTracks.size > 0;
     const capTrack = useCaptured ? getSelectedCapturedTrack() : null;
 
     const capturedList = Array.from(capturedTracks.values()).map((tr) => ({
@@ -1250,12 +1482,14 @@
       captionTracks: native.captionTracks,
       activeTracks: native.activeTracks,
       totalCues: native.totalCues,
-      sourceMode: useCaptured ? 'captured' : native.activeTracks > 0 ? 'native' : 'none',
+      sourceMode: useCaptured ? 'captured' : native.totalCues > 0 ? 'native' : 'none',
       capturedTracks: capturedList,
       selectedTrackKey: capTrack ? capTrack.key : null,
       capturedCueCount: capTrack ? capTrack.cues.length : 0,
       capturedFormat: capTrack ? capTrack.format : null,
       hideSiteCaptions,
+      forceOverlayMode,
+      overlayActive: useCaptured || (native.totalCues > 0 && forceOverlayMode),
       bottomPct:
         customBottomPct !== null
           ? customBottomPct
@@ -1263,6 +1497,8 @@
             ? Math.round(capturedStyle.bottomRatio * 100)
             : 12,
       offsetMs,
+      subRate,
+      markATime: syncPointA ? formatClock(syncPointA.t) : null,
       isTopFrame: window === window.top,
     };
   }
@@ -1297,7 +1533,7 @@
   window.addEventListener(
     'keydown',
     (e) => {
-      if (e.ctrlKey || e.metaKey || e.repeat) return;
+      if (e.ctrlKey || e.metaKey) return;
       if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) {
         return;
       }
@@ -1310,6 +1546,7 @@
       ) {
         return;
       }
+      if (code === 'Backslash' && e.repeat) return;
 
       if (getAllVideos().length === 0) return;
 
@@ -1333,7 +1570,7 @@
         e.preventDefault();
         e.stopPropagation();
         notifyManualOverride();
-        setOffset(0, true);
+        setOffset(0, true, null, true);
       }
     },
     true
@@ -1359,10 +1596,14 @@
       sendStatus(msg.requestId, getStats());
     } else if (msg.type === 'SUBSYNC_SET_OFFSET') {
       if (getAllVideos().length === 0) return;
+      if (typeof msg.subRate === 'number' && Number.isFinite(msg.subRate)) {
+        subRate = Math.max(0.8, Math.min(1.25, msg.subRate));
+      }
       const stats = setOffset(
         Number(msg.offsetMs) || 0,
         !msg.suppressToast,
-        msg.toastText || null
+        msg.toastText || null,
+        Boolean(msg.resetAll)
       );
       if (msg.requestId) {
         sendStatus(msg.requestId, {
@@ -1371,6 +1612,13 @@
           isTopFrame: window === window.top,
         });
       }
+    } else if (msg.type === 'SUBSYNC_SET_RATE') {
+      if (getAllVideos().length === 0) return;
+      const stats = setRatePivoted(msg.rate);
+      sendStatus(msg.requestId, { ...getStats(), ...stats, isTopFrame: window === window.top });
+    } else if (msg.type === 'SUBSYNC_MARK_SYNC') {
+      if (getAllVideos().length === 0) return;
+      sendStatus(msg.requestId, markSyncPoint());
     } else if (msg.type === 'SUBSYNC_SELECT_TRACK') {
       if (msg.trackKey && capturedTracks.has(msg.trackKey)) {
         selectedTrackKey = msg.trackKey;
@@ -1381,6 +1629,15 @@
         updateCapturedOverlayAndHiding();
         sendStatus(msg.requestId, getStats());
       }
+    } else if (msg.type === 'SUBSYNC_SET_FORCE_OVERLAY') {
+      forceOverlayMode = Boolean(msg.enabled);
+      if (!forceOverlayMode) {
+        removeOverlay();
+        restoreAllHiddenElements();
+      }
+      ensureOverlayLoop();
+      updateCapturedOverlayAndHiding();
+      sendStatus(msg.requestId, getStats());
     } else if (msg.type === 'SUBSYNC_SET_HIDE_SITE') {
       hideSiteCaptions = Boolean(msg.hide);
       ensureOverlayLoop();

@@ -4,8 +4,9 @@ importScripts('correlator.js');
   'use strict';
 
   const OFFSCREEN_PATH = 'offscreen.html';
-  const MAX_SAMPLES = 1200; // up to 120 s of playing audio at 10 Hz
-  const MAX_ELAPSED_MS = 150000;
+  const MAX_SAMPLES = 1200; // keep rolling history up to 120 s
+  const MAX_ELAPSED_MS = 110000;
+  const TIMEOUT_SAMPLES = 650; // stop cleanly after 65 s of playing audio if unverified
   const EVAL_INTERVAL_MS = 750;
   const TIMELINE_COLLECT_MS = 200;
 
@@ -269,12 +270,13 @@ importScripts('correlator.js');
     }
   }
 
-  function applyOffsetSilentlyOrToast(offsetMs, toastText) {
+  function applyOffsetSilentlyOrToast(offsetMs, toastText, subRate = 1) {
     if (!session) return;
     session.appliedOffsetMs = offsetMs;
     sendToFrame(session.tabId, session.targetFrameId, {
       type: 'SUBSYNC_SET_OFFSET',
       offsetMs,
+      subRate,
       suppressToast: !toastText,
       toastText,
     });
@@ -286,7 +288,7 @@ importScripts('correlator.js');
     const elapsedMs = Date.now() - session.startedAt;
     const sampleSec = Math.round(session.samples.length / 10);
 
-    const res = globalThis.SubSyncCorrelator.estimateOffset(
+    const res = globalThis.SubSyncCorrelator.estimateOffsetWithRate(
       session.cues,
       session.samples,
       {
@@ -300,6 +302,10 @@ importScripts('correlator.js');
     }
 
     if (res.ready) {
+      const rate = typeof res.rate === 'number' ? res.rate : 1;
+      const hasRateShift = Math.abs(rate - 1) >= 0.002;
+      const rateTag = hasRateShift ? ` • ${rate.toFixed(3)}×` : '';
+
       session.bestOffsetMs = res.offsetMs;
       session.bestR = res.bestR;
       session.margin = res.margin;
@@ -314,15 +320,18 @@ importScripts('correlator.js');
       const peakDb = Math.round(session.maxDbSeen);
 
       if (res.confident) {
-        const label = `Auto-synced: ${formatOffset(res.offsetMs)} (z=${zText}, match ${confPct}%, halves ${h1}/${h2}%)`;
-        applyOffsetSilentlyOrToast(res.offsetMs, `Auto-synced: ${formatOffset(res.offsetMs)}`);
+        const label = `Auto-synced: ${formatOffset(res.offsetMs)}${rateTag} (z=${zText}, match ${confPct}%, halves ${h1}/${h2}%)`;
+        const toast = hasRateShift
+          ? `Auto-synced: ${formatOffset(res.offsetMs)} • ${rate.toFixed(3)}× (FPS fixed!)`
+          : `Auto-synced: ${formatOffset(res.offsetMs)}`;
+        applyOffsetSilentlyOrToast(res.offsetMs, toast, rate);
         finishSession('locked', label, null);
         return;
       }
 
       // Never mutate subtitles until statistically verified!
       const edgeWarn = res.nearEdge ? ' • near edge!' : '';
-      session.message = `Verifying (${sampleSec}s) • Lead: ${formatOffset(res.offsetMs)} | z=${zText}/4.0 | halves ${h1}/${h2}% | ${res.lineTransitions} lines | ${peakDb} dB${edgeWarn}`;
+      session.message = `Verifying (${sampleSec}s) • Lead: ${formatOffset(res.offsetMs)}${rateTag} | z=${zText}/4.0 | halves ${h1}/${h2}% | ${res.lineTransitions} lines | ${peakDb} dB${edgeWarn}`;
     } else if (res.reason === 'gathering_audio') {
       session.message = `Gathering speech (${sampleSec}s / ~25–60 s) • peak ${Math.round(session.maxDbSeen)} dB`;
     } else if (res.reason === 'low_variance' || res.reason === 'flat_activity') {
@@ -332,7 +341,7 @@ importScripts('correlator.js');
     }
 
     // Never force-apply a low-confidence guess on timeout!
-    if (session.samples.length >= 1000 || elapsedMs >= MAX_ELAPSED_MS) {
+    if (session.samples.length >= TIMEOUT_SAMPLES || elapsedMs >= MAX_ELAPSED_MS) {
       const bestInfo = res.ready
         ? ` Best unverified guess: ${formatOffset(res.offsetMs)} (z=${res.zScore.toFixed(1)}, match ${Math.round(res.bestR * 100)}%, halves ${Math.round(res.half1R * 100)}/${Math.round(res.half2R * 100)}%, ${res.lineTransitions} lines, peak ${Math.round(session.maxDbSeen)} dB).${res.nearEdge ? ' Try ±60 s range.' : ''}`
         : ` Audio peak ${Math.round(session.maxDbSeen)} dB, dyn ${Math.round(session.dynDb)} dB.`;
@@ -461,9 +470,12 @@ importScripts('correlator.js');
 
     chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id }, (streamId) => {
       if (chrome.runtime.lastError || !streamId) {
+        const reason =
+          (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+          'no stream id';
         sendToFrame(tab.id, undefined, {
           type: 'SUBSYNC_TOAST',
-          text: 'Auto-Sync unavailable on this tab',
+          text: `Auto-Sync shortcut error: ${reason}`,
           isWarning: true,
         });
         return;

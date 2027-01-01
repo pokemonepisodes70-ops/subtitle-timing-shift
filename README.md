@@ -16,19 +16,22 @@ A 100% free, local, zero-dependency Manifest V3 Chrome/Edge/Brave extension that
    - Works on **both** native HTML5 `<track>` / `video.textTracks` players **and** custom JS players that fetch `.vtt`/`.srt`/`.ass`/`.ttml`/JSON subtitle files and draw their own HTML overlay (like players where `video.textTracks` is empty).
    - On custom JS players, shifting or Auto-Sync displays a synced overlay from the site's own intercepted subtitle track and auto-hides the site's original duplicate caption text (toggleable in the popup). Returning offset to `0.00 s` (`\`) restores the site's original display untouched.
    - You can close the popup immediately—analysis continues in the background while you watch.
-   - Once it gets a **statistically verified** lock (typically **~25–60 s** of dialogue—both halves of the clip must agree, with peak `z ≥ 4.0`), it applies the exact offset, shows a toast right over fullscreen video, **stops capturing audio**, and returns CPU usage to 0%. It will **not** auto-apply unverified guesses.
+   - Once it gets a **statistically verified** lock (3-tier gate: **`~16 s`** clean dialogue, **`~22 s`** normal dialogue, **`~35 s`** noisy TV audio—both halves must agree, `z ≥ 4.2`), it applies the exact offset (and fixes `23.976 ↔ 25 fps` mismatches automatically), shows a toast right over fullscreen video, **stops capturing audio**, and returns CPU usage to 0%. Stops cleanly after `65 s` of audio without auto-applying unverified guesses.
 3. If you want to search farther than ±30 s, switch the dropdown (`±15 s`, `±30 s`, `±60 s`).
 
-## Manual Hotkeys (still available anytime)
-- `[` / `]` — Shift subtitles **-0.2 s** (earlier) / **+0.2 s** (later)
+## Manual Hotkeys & Drift Controls
+- `[` / `]` (tap or hold continuously) — Shift subtitles **-0.2 s** (earlier) / **+0.2 s** (later)
 - `Shift` + `[` / `]` — Shift **-1.0 s** / **+1.0 s**
 - `Alt` + `[` / `]` — Shift **-0.05 s** / **+0.05 s**
-- `\` — Reset offset to `0.00 s`
+- `\` — Reset offset & FPS rate to `0.00 s` / `1.000×`
+- **FPS presets (`0.959×` / `1.000×` / `1.043×`) & `Mark A` → `Mark B`:** fix `23.976 ↔ 25 fps` or arbitrary linear speed drift.
+- **Force overlay mode:** available in the popup if a site exposes `video.textTracks` but ignores in-place cue shifts.
+- **If `Alt + Shift + S` doesn't fire:** check `chrome://extensions/shortcuts` (or `brave://extensions/shortcuts`) to bind it manually.
 
 *(Using a manual hotkey or button stops an active Auto-Sync run.)*
 
 ## Limitations
-- Works on HTML5 `<track>` subtitles and players backed by `video.textTracks` (including `hidden` tracks used by Video.js, Plyr, HLS.js, Shaka, and most embedded iframe players). Newly buffered HLS/DASH subtitle cues stay shifted automatically.
-- Cannot shift **burned-in** subtitles or players that parse `.vtt`/`.srt` purely in JS without exposing `video.textTracks` (the popup will tell you when it sees `0 native HTML5 caption tracks`).
+- Works on HTML5 `<track>` / `video.textTracks` players (including `hidden` tracks) and custom JS players that fetch `.vtt`/`.srt`/`.ass`/`.ttml`/JSON subtitles. Newly buffered HLS/DASH subtitle cues stay shifted automatically.
+- Cannot shift **burned-in** (hard-coded) subtitles or subtitle files embedded inside Web Workers/encrypted binary formats.
 - DRM-protected players (e.g., Netflix/Disney+) may block tab audio capture; Auto-Sync needs non-DRM audio and clear dialogue + pauses.
-- If a video has **frame-rate drift** (e.g., 23.976 vs 25 fps) over a long movie, press `Alt + Shift + S` again later in the movie to re-lock.
+- Videos with **commercial/act-break cuts** (sudden jumps at fade-to-blacks) need a subtitle file matched to the same rip, or a quick long-press `[`/`]` / `Alt+Shift+S` re-lock after the cut.

@@ -483,29 +483,40 @@
     const margin = bestScore - Math.max(0, secondBest);
     const nearEdge = Math.abs(bestShift) >= maxOffsetSec - 1.0;
 
-    // Strict, statistically calibrated lock gate (verified near 0% false lock rate).
-    const confident =
-      n >= 250 &&
-      lineTransitions >= 6 &&
-      splitValid &&
-      zScore >= 4.0 &&
-      bestScore >= 0.36 &&
-      minHalfR >= 0.24 &&
-      margin >= 0.11;
-
-    // Even stronger early lock when audio matches cleanly with zero ambiguity.
-    const veryConfident =
-      n >= 200 &&
+    // 1. Ultra-fast lock on clean, unambiguous dialogue (~16 s).
+    const ultraFastLock =
+      n >= 160 &&
       lineTransitions >= 5 &&
       splitValid &&
-      zScore >= 4.8 &&
-      bestScore >= 0.50 &&
-      minHalfR >= 0.35 &&
-      margin >= 0.18;
+      zScore >= 4.6 &&
+      bestScore >= 0.45 &&
+      minHalfR >= 0.32 &&
+      margin >= 0.15;
+
+    // 2. Strong lock on normal TV/movie dialogue (~22–35 s).
+    const strongLock =
+      n >= 220 &&
+      lineTransitions >= 6 &&
+      splitValid &&
+      zScore >= 4.2 &&
+      bestScore >= 0.30 &&
+      minHalfR >= 0.22 &&
+      margin >= 0.08;
+
+    // 3. Statistical lock for noisy real-world audio (hospital hum/music/whispers)
+    // where raw r sits around 0.22–0.30 while z >= 4.0 and BOTH halves agree across 10+ lines.
+    const statLock =
+      n >= 350 &&
+      lineTransitions >= 10 &&
+      splitValid &&
+      zScore >= 4.2 &&
+      bestScore >= 0.22 &&
+      minHalfR >= 0.18 &&
+      margin >= 0.06;
 
     return {
       ready: true,
-      confident: confident || veryConfident,
+      confident: ultraFastLock || strongLock || statLock,
       sampleCount: n,
       offsetMs,
       shiftSec: offsetMs / 1000,
@@ -528,9 +539,50 @@
     };
   }
 
+  const CANDIDATE_RATES = [1, 25 / 23.976, 23.976 / 25];
+
+  function estimateOffsetWithRate(rawCues, samples, options = {}) {
+    const base = estimateOffset(rawCues, samples, options);
+    base.rate = 1;
+
+    // Fast path: crisp lock at normal 1.000x speed.
+    if (base.ready && base.confident && base.zScore >= 4.8 && base.bestR >= 0.50) {
+      return base;
+    }
+
+    // Only test alternate NTSC/PAL FPS ratios once enough audio is collected (>= 30 s)
+    // so short clips cannot hallucinate a framerate switch.
+    if (!Array.isArray(samples) || samples.length < 300) {
+      return base;
+    }
+
+    let best = base;
+    for (let i = 1; i < CANDIDATE_RATES.length; i++) {
+      const rate = CANDIDATE_RATES[i];
+      const scaled = rawCues.map((pair) => [pair[0] * rate, pair[1] * rate]);
+      const alt = estimateOffset(scaled, samples, options);
+      alt.rate = rate;
+      if (!alt.ready) continue;
+
+      if (alt.confident) {
+        const clearlyBetter =
+          !best.confident ||
+          (alt.bestR >= best.bestR + 0.08 && alt.zScore >= best.zScore + 0.8);
+        if (clearlyBetter) {
+          best = alt;
+        }
+      } else if (!best.confident && (!best.ready || alt.zScore > best.zScore + 0.4)) {
+        best = alt;
+      }
+    }
+
+    return best;
+  }
+
   return {
     mergeIntervals,
     buildOnsetIntervals,
     estimateOffset,
+    estimateOffsetWithRate,
   };
 });
