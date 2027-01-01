@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Subtitle Timing Shift — Auto-Sync Streaming Subtitles in Chrome, Edge &amp; Brave</title>
+    <meta
+      name="description"
+      content="Free, open-source Chrome, Edge, and Brave extension that automatically syncs or shifts out-of-sync streaming subtitles locally using live audio analysis. No .srt files, no accounts, no API keys."
+    />
+    <meta name="keywords" content="subtitle timing shift, auto sync subtitles chrome extension, subtitle delay extension, brave subtitle sync, edge subtitle sync, html5 subtitles" />
+    <link rel="icon" type="image/png" href="icon128.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Subtitle Timing Shift — Auto-Sync Streaming Subtitles" />
+    <meta
+      property="og:description"
+      content="Automatically sync or shift any site's own HTML5 or custom subtitles locally using live audio analysis. Free, MIT, Manifest V3."
+    />
+    <meta property="og:url" content="https://pokemonepisodes70-ops.github.io/subtitle-timing-shift/" />
+    <meta property="og:image" content="https://pokemonepisodes70-ops.github.io/subtitle-timing-shift/preview.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Subtitle Timing Shift",
+        "operatingSystem": "Windows, macOS, Linux (Chrome, Edge, Brave)",
+        "applicationCategory": "BrowserApplication",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+        "url": "https://pokemonepisodes70-ops.github.io/subtitle-timing-shift/",
+        "downloadUrl": "https://github.com/pokemonepisodes70-ops/subtitle-timing-shift/releases/latest",
+        "codeRepository": "https://github.com/pokemonepisodes70-ops/subtitle-timing-shift",
+        "description": "Free, local Manifest V3 browser extension that auto-syncs or manually shifts out-of-sync streaming subtitles without downloading .srt files."
+      }
+    </script>
+    <style>
+      :root {
+        --bg: #0b1222;
+        --card: #111c33;
+        --border: #24344f;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --cyan: #38bdf8;
+        --blue: #0284c7;
+        --green: #34d399;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+        background: radial-gradient(circle at 80% 10%, #102a45 0%, var(--bg) 52%);
+        color: var(--text);
+        line-height: 1.6;
+      }
+      main {
+        max-width: 980px;
+        margin: 0 auto;
+        padding: 48px 20px 64px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 18px;
+        font-weight: 700;
+        color: var(--cyan);
+        font-size: 14px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .brand img {
+        width: 40px;
+        height: 40px;
+        border-radius: 10px;
+      }
+      h1 {
+        font-size: clamp(32px, 5vw, 52px);
+        line-height: 1.12;
+        margin: 0 0 16px;
+        letter-spacing: -0.02em;
+      }
+      .lead {
+        font-size: 18px;
+        color: var(--muted);
+        max-width: 680px;
+        margin: 0 0 28px;
+      }
+      .cta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-bottom: 36px;
+      }
+      .btn {
+        display: inline-block;
+        padding: 12px 20px;
+        border-radius: 10px;
+        font-weight: 700;
+        font-size: 15px;
+        text-decoration: none;
+        border: 1px solid var(--border);
+        color: var(--text);
+        background: var(--card);
+        transition: transform 120ms ease, background 120ms ease;
+      }
+      .btn:hover { transform: translateY(-1px); background: #1a2a47; }
+      .btn.primary {
+        background: var(--blue);
+        border-color: var(--cyan);
+        color: #ffffff;
+      }
+      .btn.primary:hover { background: #0369a1; }
+      .preview {
+        width: 100%;
+        border-radius: 14px;
+        border: 1px solid var(--border);
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+        margin-bottom: 40px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+        margin-bottom: 40px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 20px;
+      }
+      .card h2 {
+        margin: 0 0 8px;
+        font-size: 17px;
+        color: var(--cyan);
+      }
+      .card p {
+        margin: 0;
+        font-size: 14.5px;
+        color: var(--muted);
+      }
+      section.install {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 24px;
+        margin-bottom: 32px;
+      }
+      section.install h2 { margin-top: 0; font-size: 20px; }
+      ol { margin: 0; padding-left: 20px; color: var(--muted); }
+      li { margin-bottom: 8px; }
+      code, kbd {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        background: #0f172a;
+        border: 1px solid #334155;
+        color: #e2e8f0;
+        padding: 1px 6px;
+        border-radius: 5px;
+        font-size: 0.9em;
+      }
+      footer {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        font-size: 13.5px;
+        color: var(--muted);
+        border-top: 1px solid var(--border);
+        padding-top: 20px;
+      }
+      footer a { color: var(--cyan); text-decoration: none; }
+      footer a:hover { text-decoration: underline; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">
+        <img src="icon128.png" alt="Subtitle Timing Shift icon" />
+        <span>Subtitle Timing Shift &bull; Chrome, Edge &amp; Brave</span>
+      </div>
+
+      <h1>Fix out-of-sync streaming subtitles automatically.</h1>
+      <p class="lead">
+        A free, open-source Manifest V3 browser extension that auto-syncs and shifts any site&rsquo;s
+        own subtitles locally using live audio analysis&mdash;zero <code>.srt</code> downloads,
+        zero accounts, zero API keys, and zero data leaving your device.
+      </p>
+
+      <div class="cta">
+        <a
+          class="btn primary"
+          href="https://github.com/pokemonepisodes70-ops/subtitle-timing-shift/releases/latest"
+        >
+          Download Latest Release (.zip)
+        </a>
+        <a
+          class="btn"
+          href="https://github.com/pokemonepisodes70-ops/subtitle-timing-shift"
+        >
+          View Source on GitHub
+        </a>
+      </div>
+
+      <img
+        class="preview"
+        src="preview.png"
+        alt="Subtitle Timing Shift extension popup showing local Auto-Sync lock and timing controls"
+      />
+
+      <div class="grid">
+        <div class="card">
+          <h2>Local Audio Auto-Sync</h2>
+          <p>
+            Press <kbd>Alt+Shift+S</kbd> or click <strong>Auto-Sync</strong> to analyze speech-band
+            audio (300&ndash;3400&nbsp;Hz) locally and lock subtitles with z-score and split-half
+            verification in ~16&ndash;35&nbsp;s. Stops capturing automatically on lock.
+          </p>
+        </div>
+        <div class="card">
+          <h2>Auto FPS Drift Detection</h2>
+          <p>
+            Automatically detects <code>23.976 &harr; 25 fps</code> mismatches
+            (<code>1.043&times;</code> / <code>0.959&times;</code>), plus 1-click presets and
+            2-point <strong>Mark A &rarr; Mark B</strong> calibration for any linear drift.
+          </p>
+        </div>
+        <div class="card">
+          <h2>Native &amp; Custom Players</h2>
+          <p>
+            Works on HTML5 <code>video.textTracks</code>, cross-origin <code>&lt;iframe&gt;</code>
+            embeds, and custom JS subtitle overlays (<code>.vtt</code>, <code>.srt</code>,
+            <code>.ass</code>, <code>.ttml</code>, JSON) with style matching and auto-hiding.
+          </p>
+        </div>
+        <div class="card">
+          <h2>Instant Manual Hotkeys</h2>
+          <p>
+            Tap or hold <kbd>[</kbd> / <kbd>]</kbd> to glide &plusmn;0.2&nbsp;s continuously,
+            <kbd>Shift</kbd>+<kbd>[</kbd>/<kbd>]</kbd> for &plusmn;1.0&nbsp;s,
+            <kbd>Alt</kbd>+<kbd>[</kbd>/<kbd>]</kbd> for &plusmn;0.05&nbsp;s, and <kbd>\</kbd>
+            to reset.
+          </p>
+        </div>
+      </div>
+
+      <section class="install">
+        <h2>Install in 30 seconds</h2>
+        <ol>
+          <li>
+            Download the latest <code>subtitle-timing-shift-v*.zip</code> from
+            <a
+              href="https://github.com/pokemonepisodes70-ops/subtitle-timing-shift/releases/latest"
+              style="color: #38bdf8"
+              >GitHub Releases</a
+            >
+            and unzip it.
+          </li>
+          <li>
+            Open <code>chrome://extensions</code> (or <code>edge://extensions</code> /
+            <code>brave://extensions</code>) and enable <strong>Developer mode</strong>.
+          </li>
+          <li>Click <strong>Load unpacked</strong> and pick the unzipped folder.</li>
+          <li>Refresh any open video tab and click the extension icon (or press <kbd>Alt+Shift+S</kbd>).</li>
+        </ol>
+      </section>
+
+      <footer>
+        <a href="https://github.com/pokemonepisodes70-ops/subtitle-timing-shift">GitHub Repository</a>
+        <a href="https://github.com/pokemonepisodes70-ops/subtitle-timing-shift/blob/main/PRIVACY.md">Privacy Policy</a>
+        <a href="https://github.com/pokemonepisodes70-ops/subtitle-timing-shift/blob/main/LICENSE">MIT License</a>
+        <span>100% local &bull; No servers &bull; No tracking</span>
+      </footer>
+    </main>
+  </body>
+</html>
