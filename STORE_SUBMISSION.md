@@ -1,7 +1,7 @@
 # Store Submission Copy-Paste Guide
 
 Upload zip:
-`C:\Users\Kartik Gupta\.gemini\antigravity\scratch\subtitle-timing-shift-v1.4.0.zip`
+`subtitle-timing-shift-v1.4.0.zip` (from the latest GitHub Release or your local build folder)
 
 ## 1. Where to publish
 - **Chrome Web Store** (one-time $5 developer fee): https://chrome.google.com/webstore/devconsole
